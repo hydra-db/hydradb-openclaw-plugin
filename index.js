@@ -78,10 +78,7 @@ export default function hydradb(api) {
     if (!/write|edit|create|save|apply/i.test(toolName)) return
     const params = event?.params ?? {}
     const file = params.file_path ?? params.path ?? params.file
-    engine.start("post-tool-use", JSON.stringify({ tool_input: { file_path: file } }), {
-      lane: "files",
-      env: engineEnv(config),
-    })
+    engine.start("post-tool-use", JSON.stringify({ tool_input: { file_path: file } }), { env: engineEnv(config) })
   })
 
   api.on("agent_end", async (event, ctx) => {
@@ -97,6 +94,6 @@ export default function hydradb(api) {
   })
 
   api.on("session_start", async () => {
-    engine.start("session-sync-hook", "{}", { lane: "files", env: engineEnv(config) })
+    engine.start("session-sync-hook", "{}", { env: engineEnv(config) })
   })
 }
