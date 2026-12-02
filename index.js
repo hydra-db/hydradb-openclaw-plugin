@@ -1,9 +1,8 @@
-import { spawnSync } from "node:child_process"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { createEngineRunner } from "./scripts/lib/engine-runner.mjs"
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
-const RUNNER = path.join(ROOT, "scripts", "run-plugin.sh")
 
 function engineEnv(config = {}) {
   const env = { ...process.env, CLAUDE_PLUGIN_ROOT: ROOT }
@@ -17,15 +16,13 @@ function engineEnv(config = {}) {
   return env
 }
 
-function runEngine(subcommand, stdin, config) {
-  const res = spawnSync("bash", [RUNNER, subcommand], {
-    input: stdin ?? "",
-    encoding: "utf8",
-    timeout: 30000,
-    env: engineEnv(config),
-  })
-  return res.stdout ?? ""
-}
+/**
+ * The shared HydraDB engine, started without blocking the gateway: recall is awaited (with a time
+ * limit), capture and sync run in the background. One session's recall and capture run in order;
+ * other sessions and channels are not held up.
+ */
+const engine = createEngineRunner()
+const turnLane = (sessionId) => `turn:${sessionId}`
 
 function parseContext(out) {
   for (const line of String(out).trim().split("\n")) {
@@ -68,7 +65,10 @@ export default function hydradb(api) {
     if (!prompt) return undefined
     const sessionId = ctx?.sessionId ?? ctx?.runId ?? "openclaw"
     const recalled = parseContext(
-      runEngine("user-prompt-submit", JSON.stringify({ session_id: sessionId, prompt }), config)
+      await engine.run("user-prompt-submit", JSON.stringify({ session_id: sessionId, prompt }), {
+        lane: turnLane(sessionId),
+        env: engineEnv(config),
+      })
     )
     return recalled ? { prependContext: recalled } : undefined
   })
@@ -78,7 +78,10 @@ export default function hydradb(api) {
     if (!/write|edit|create|save|apply/i.test(toolName)) return
     const params = event?.params ?? {}
     const file = params.file_path ?? params.path ?? params.file
-    runEngine("post-tool-use", JSON.stringify({ tool_input: { file_path: file } }), config)
+    engine.start("post-tool-use", JSON.stringify({ tool_input: { file_path: file } }), {
+      lane: "files",
+      env: engineEnv(config),
+    })
   })
 
   api.on("agent_end", async (event, ctx) => {
@@ -87,10 +90,13 @@ export default function hydradb(api) {
     const sessionId = ctx?.sessionId ?? event?.sessionId ?? ctx?.runId ?? event?.runId ?? "openclaw"
     const assistant =
       event?.response ?? event?.message ?? event?.output ?? event?.result ?? lastAssistantMessage(event?.messages)
-    runEngine("stop", JSON.stringify({ session_id: sessionId, last_assistant_message: assistant }), config)
+    engine.start("stop", JSON.stringify({ session_id: sessionId, last_assistant_message: assistant }), {
+      lane: turnLane(sessionId),
+      env: engineEnv(config),
+    })
   })
 
   api.on("session_start", async () => {
-    runEngine("session-sync-hook", "{}", config)
+    engine.start("session-sync-hook", "{}", { lane: "files", env: engineEnv(config) })
   })
 }
