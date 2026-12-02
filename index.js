@@ -23,6 +23,8 @@ function engineEnv(config = {}) {
  */
 const engine = createEngineRunner()
 const turnLane = (sessionId) => `turn:${sessionId}`
+/** A prompt whose recall time ran out is still recorded for its turn's capture, without recall. */
+const SKIP_RECALL = { HYDRADB_AUTO_RECALL: "false" }
 
 function parseContext(out) {
   for (const line of String(out).trim().split("\n")) {
@@ -68,6 +70,7 @@ export default function hydradb(api) {
       await engine.run("user-prompt-submit", JSON.stringify({ session_id: sessionId, prompt }), {
         lane: turnLane(sessionId),
         env: engineEnv(config),
+        late: SKIP_RECALL,
       })
     )
     return recalled ? { prependContext: recalled } : undefined
