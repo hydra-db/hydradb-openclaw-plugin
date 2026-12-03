@@ -56,15 +56,20 @@ only on ClawHub, and this plugin is not on ClawHub. OpenClaw asks you to confirm
 the npm source and the plugin capabilities. In a script or CI (no terminal), add
 `--force --accept-capabilities`.
 
-Set your credentials in the environment of the OpenClaw gateway, then restart it:
+Put your credentials in `~/.openclaw/.env`. The gateway reads this file when it
+starts, however it is started. Then restart the gateway:
 
 ```bash
-export HYDRADB_API_KEY="your-api-key"
-export HYDRADB_DATABASE="your-database"
-# Optional: HYDRADB_COLLECTION, HYDRADB_BASE_URL.
-# OpenClaw-prefixed names also work: HYDRA_OPENCLAW_API_KEY / HYDRA_OPENCLAW_TENANT_ID
+cat >> ~/.openclaw/.env <<'EOF'
+HYDRADB_API_KEY=your-api-key
+HYDRADB_DATABASE=your-database
+EOF
 openclaw gateway restart
 ```
+
+Optional: `HYDRADB_COLLECTION` and `HYDRADB_BASE_URL`. The same names also work
+when they are set in the gateway's own environment. The OpenClaw-prefixed names
+`HYDRA_OPENCLAW_API_KEY` and `HYDRA_OPENCLAW_TENANT_ID` also work.
 
 Version 0.1.0 does not read credentials from the OpenClaw plugin config block
 (`plugins.entries.hydradb.config`). Use the environment.
@@ -93,7 +98,7 @@ with "plugin manifest id "openclaw" is reserved by OpenClaw core".
    `memory-lancedb` entries that 0.0.1 disabled.
 2. Delete the old plugin files: `rm -rf ~/.openclaw/extensions/openclaw`.
 3. Run `openclaw config validate`, then install as above.
-4. Move your credentials to the environment names above. The 0.0.1 config keys
+4. Put your credentials in `~/.openclaw/.env` as above. The 0.0.1 config keys
    (`apiKey`, `tenantId`) are not read.
 
 ## Usage
