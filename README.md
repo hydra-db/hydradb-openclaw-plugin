@@ -53,8 +53,9 @@ openclaw plugins install npm:@hydradb/openclaw
 
 Keep the `npm:` prefix. Recent OpenClaw versions look up a name with no prefix
 only on ClawHub, and this plugin is not on ClawHub. OpenClaw asks you to confirm
-the npm source and the plugin capabilities. In a script or CI (no terminal), add
-`--force --accept-capabilities`.
+the npm source (and, on newer versions, the plugin capabilities). In a script or
+CI (no terminal), add `--force`. Also add `--accept-capabilities` when
+`openclaw plugins install --help` lists it (2026.12.1 does; 2026.6.35 rejects it).
 
 Put your credentials in `~/.openclaw/.env`. The gateway reads this file when it
 starts, however it is started. Then restart the gateway:
