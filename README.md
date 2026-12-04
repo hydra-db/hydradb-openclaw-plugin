@@ -48,10 +48,11 @@ Everything else (`scripts/`, config, API docs, conformance vectors) is shared as
 Requires OpenClaw 2026.6.0 or later (`openclaw --version`).
 
 > **Release status.** This README is for version 0.1.0. Version 0.1.0 is not
-> on npm yet. `npm:@hydradb/openclaw` installs 0.0.1, the retired package with
+> on npm yet. `npm:@hydradb/openclaw` gets 0.0.1, the retired package with
 > the plugin id `openclaw` (see
-> [Upgrade from 0.0.1](#upgrade-from-hydradbopenclaw-001)). Until 0.1.0 is on
-> npm, install from a local checkout:
+> [Upgrade from 0.0.1](#upgrade-from-hydradbopenclaw-001)). On OpenClaw
+> 2026.12.1 that install fails with "package install requires compiled runtime
+> output". Until 0.1.0 is on npm, install from a local checkout:
 
 ```bash
 git clone https://github.com/hydra-db/hydradb-openclaw-plugin.git
