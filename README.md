@@ -45,26 +45,62 @@ Everything else (`scripts/`, config, API docs, conformance vectors) is shared as
 
 ## Install
 
-Place this repo where OpenClaw loads plugins, or publish it and add it to your
-OpenClaw config. Provide credentials either through OpenClaw's plugin config
-(`api_key`, `database`, optional `collection`/`base_url`) or the environment:
+Requires OpenClaw 2026.6.0 or later (`openclaw --version`).
 
 ```bash
-export HYDRADB_API_KEY="your-api-key"
-export HYDRADB_DATABASE="your-database"
-# OpenClaw-prefixed names also work: HYDRA_OPENCLAW_API_KEY / HYDRA_OPENCLAW_TENANT_ID
+openclaw plugins install npm:@hydradb/openclaw
 ```
 
-## Install
+Keep the `npm:` prefix. Recent OpenClaw versions look up a name with no prefix
+only on ClawHub, and this plugin is not on ClawHub. OpenClaw asks you to confirm
+the npm source (and, on newer versions, the plugin capabilities). In a script or
+CI (no terminal), add `--force`. Also add `--accept-capabilities` when
+`openclaw plugins install --help` lists it (2026.12.1 does; 2026.6.35 rejects it).
+
+Put your credentials in `~/.openclaw/.env`. The gateway reads this file when it
+starts, however it is started. Then restart the gateway:
 
 ```bash
-openclaw plugins install /path/to/hydradb-openclaw --link   # or publish + install by name
+cat >> ~/.openclaw/.env <<'EOF'
+HYDRADB_API_KEY=your-api-key
+HYDRADB_DATABASE=your-database
+EOF
+openclaw gateway restart
 ```
 
-Credentials come from OpenClaw plugin config (`api_key`, `database`, optional
-`collection`/`base_url`) or the environment. The default search mode is `memory`;
-set `HYDRADB_SEARCH_MODE=both` if you also want synced workspace knowledge to
-auto-recall.
+Optional: `HYDRADB_COLLECTION` and `HYDRADB_BASE_URL`. The same names also work
+when they are set in the gateway's own environment. The OpenClaw-prefixed names
+`HYDRA_OPENCLAW_API_KEY` and `HYDRA_OPENCLAW_TENANT_ID` also work.
+
+Version 0.1.0 does not read credentials from the OpenClaw plugin config block
+(`plugins.entries.hydradb.config`). Use the environment.
+
+The default search mode is `memory`; set `HYDRADB_SEARCH_MODE=both` if you also
+want synced workspace knowledge to auto-recall.
+
+To install from a local checkout instead:
+
+```bash
+git clone https://github.com/hydra-db/hydradb-openclaw-plugin.git
+openclaw plugins install ./hydradb-openclaw-plugin
+```
+
+### Upgrade from `@hydradb/openclaw` 0.0.1
+
+Version 0.0.1 came from the retired
+[openclaw-hydradb](https://github.com/hydra-db/openclaw-hydradb) repository. It
+installed with the plugin id `openclaw`, which OpenClaw now reserves, so after an
+OpenClaw upgrade every `openclaw plugins` and `openclaw config` command stops
+with "plugin manifest id "openclaw" is reserved by OpenClaw core".
+`openclaw doctor --fix` does not repair it. Do these steps once:
+
+1. In `~/.openclaw/openclaw.json`, remove `plugins.entries.openclaw`. Also remove
+   `plugins.slots.memory` if it is `"openclaw"`, and the `memory-core` and
+   `memory-lancedb` entries that 0.0.1 disabled.
+2. Delete the old plugin files: `rm -rf ~/.openclaw/extensions/openclaw`.
+3. Run `openclaw config validate`, then install as above.
+4. Put your credentials in `~/.openclaw/.env` as above. The 0.0.1 config keys
+   (`apiKey`, `tenantId`) are not read.
 
 ## Usage
 

@@ -1,5 +1,5 @@
 {
-  "name": "@hydra-db/hydradb-openclaw",
+  "name": "@hydradb/openclaw",
   "version": "0.1.0",
   "description": "Persistent long-term memory for OpenClaw via HydraDB: prompt-time recall, workspace sync, and conversation capture.",
   "author": "HydraDB <support@hydradb.com>",
