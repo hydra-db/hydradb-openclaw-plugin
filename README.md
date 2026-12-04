@@ -47,6 +47,19 @@ Everything else (`scripts/`, config, API docs, conformance vectors) is shared as
 
 Requires OpenClaw 2026.6.0 or later (`openclaw --version`).
 
+> **Release status.** This README is for version 0.1.0. Version 0.1.0 is not
+> on npm yet. `npm:@hydradb/openclaw` installs 0.0.1, the retired package with
+> the plugin id `openclaw` (see
+> [Upgrade from 0.0.1](#upgrade-from-hydradbopenclaw-001)). Until 0.1.0 is on
+> npm, install from a local checkout:
+
+```bash
+git clone https://github.com/hydra-db/hydradb-openclaw-plugin.git
+openclaw plugins install ./hydradb-openclaw-plugin
+```
+
+When 0.1.0 is on npm, install it from npm instead:
+
 ```bash
 openclaw plugins install npm:@hydradb/openclaw
 ```
@@ -78,13 +91,6 @@ Version 0.1.0 does not read credentials from the OpenClaw plugin config block
 The default search mode is `memory`; set `HYDRADB_SEARCH_MODE=both` if you also
 want synced workspace knowledge to auto-recall.
 
-To install from a local checkout instead:
-
-```bash
-git clone https://github.com/hydra-db/hydradb-openclaw-plugin.git
-openclaw plugins install ./hydradb-openclaw-plugin
-```
-
 ### Upgrade from `@hydradb/openclaw` 0.0.1
 
 Version 0.0.1 came from the retired
@@ -98,7 +104,8 @@ with "plugin manifest id "openclaw" is reserved by OpenClaw core".
    `plugins.slots.memory` if it is `"openclaw"`, and the `memory-core` and
    `memory-lancedb` entries that 0.0.1 disabled.
 2. Delete the old plugin files: `rm -rf ~/.openclaw/extensions/openclaw`.
-3. Run `openclaw config validate`, then install as above.
+3. Run `openclaw config validate`, then install as above (from a local
+   checkout until 0.1.0 is on npm).
 4. Put your credentials in `~/.openclaw/.env` as above. The 0.0.1 config keys
    (`apiKey`, `tenantId`) are not read.
 
