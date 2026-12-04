@@ -87,6 +87,11 @@ turn (Claude provider) answered from recalled HydraDB context resolved via the
 `HYDRA_OPENCLAW_*` env prefix. Turn capture (`agent_end`) requires the
 `hooks.allowConversationAccess` opt-in above.
 
+## HydraDB API
+
+The plugin calls the HydraDB v2 API. For the API reference, see
+[docs.hydradb.com/api-reference/v2](https://docs.hydradb.com/api-reference/v2).
+
 ## License
 
 [Apache 2.0](LICENSE) - Copyright (c) 2026 HydraDB
