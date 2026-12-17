@@ -40,7 +40,9 @@ Everything else (`scripts/`, config, API docs, conformance vectors) is shared as
 ## Prerequisites
 
 - Node.js >= 18
-- A HydraDB account: API key + database ([hydradb.com](https://hydradb.com))
+- A HydraDB API key and database. No account yet? Run
+  `npx -y @hydradb/setup@latest init -y --agent openclaw --claimable` in your project: it creates a
+  claimable database and a key, which you can claim later to keep. Or sign up at [hydradb.com](https://hydradb.com)
 - OpenClaw
 
 ## Install
