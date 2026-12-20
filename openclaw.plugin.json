@@ -26,19 +26,10 @@
     }
   },
   "uiHints": {
-    "api_key": {
-      "label": "HydraDB API key",
-      "sensitive": true
-    },
-    "database": {
-      "label": "Database"
-    },
-    "collection": {
-      "label": "Collection (optional)"
-    },
-    "base_url": {
-      "label": "API base URL (optional)"
-    }
+    "api_key": { "label": "HydraDB API key", "sensitive": true },
+    "database": { "label": "Database" },
+    "collection": { "label": "Collection (optional)" },
+    "base_url": { "label": "API base URL (optional)" }
   },
   "skills": [
     "skills/auto-recall",
