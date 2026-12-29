@@ -69,6 +69,7 @@ function lastAssistantMessage(messages = []) {
  * - after_tool_call: incremental workspace sync after file-writing tools.
  * - agent_end: capture the completed turn.
  * - session_start: sync workspace docs into HydraDB.
+ * - gateway methods memory.setCapture and memory.awaitIngestion, on a host that has them.
  *
  * Credentials resolve from plugin config or the HYDRADB_* / HYDRA_OPENCLAW_* env.
  */
