@@ -81,23 +81,37 @@ function relationsForChunk(result, chunk) {
   ).filter(Boolean);
 }
 
-// Mirrors HydraDB's documented `buildContextString` reference formatter
-// (docs: essentials/v2/api-results): ENTITY PATHS, then per chunk a `Chunk N` /
-// `Source:` / text block followed by its Graph Relations and Extra Context, each
-// closed by `---`. This adds the MEMORY/KNOWLEDGE label the plugin needs to keep
-// two result sets apart, plus redaction and truncation the reference omits.
+// HydraDB sends an llm_prompt for a search that found nothing too, which is not worth a place in
+// the prompt. The sentence can also be part of a stored text, so it counts only without chunks.
+function usesServerPrompt(result) {
+  return Boolean(result?.llmPrompt) && (result.chunks.length > 0 || !/^No results found for this query\.$/m.test(result.llmPrompt));
+}
+
+// The text of one result set, under the MEMORY/KNOWLEDGE label the plugin needs to keep two of
+// them apart. HydraDB's own rendering (llm_prompt) goes in whole. A response without one is
+// rendered here after HydraDB's documented `buildContextString` reference formatter
+// (docs: essentials/v2/api-results): ENTITY PATHS, then per chunk a `Chunk N` / `Source:` / text
+// block followed by its Graph Relations and Extra Context, each closed by `---`, with the
+// truncation the reference omits.
 export function buildContextString(label, result) {
   const lines = [];
 
   // Put warnings and table data ahead of prose so a long recall cannot hide
   // them. Bound each extension independently as well as the whole block.
-  for (const [title, value] of [["WARNINGS", result?.warnings], ["TABLE DATA", result?.tabularData]]) {
+  // HydraDB's own rendering has the whole table.
+  const tableData = usesServerPrompt(result) ? null : result?.tabularData;
+  for (const [title, value] of [["WARNINGS", result?.warnings], ["TABLE DATA", tableData]]) {
     if (value == null || (Array.isArray(value) && !value.length)) continue;
     const rendered = JSON.stringify(value);
     const limit = 700;
     lines.push(`=== ${label} ${title} ===`);
     lines.push(rendered.length > limit ? `${rendered.slice(0, limit)} [additional data omitted]` : rendered);
     lines.push("");
+  }
+
+  if (usesServerPrompt(result)) {
+    lines.push(`=== ${label} CONTEXT ===`, result.llmPrompt);
+    return lines.join("\n").trim();
   }
 
   const paths = Array.isArray(result.graphContext?.queryPathsDetailed)
@@ -165,38 +179,42 @@ export function buildContextString(label, result) {
   return lines.join("\n").trim();
 }
 
-// Each injected chunk keeps at most this much of its text.
+// The limits of the text rendered here: each chunk, and the whole block when maxContextChars is
+// not set. HydraDB's own rendering has neither.
 const INJECTED_CHUNK_CHARS = 700;
+const RENDERED_BLOCK_CHARS = 7000;
 
-// The marker for a block cut at maxContextChars: what it left out, counting the chunks whose
-// header ("Chunk N", written by buildContextString) fell in the cut part.
+// The marker for a block cut at its limit: what it left out, counting the chunks whose header fell
+// in the cut part ("Chunk N" from buildContextString, "### N. title" and its details from HydraDB).
 function blockCutMarker(omitted) {
-  const hidden = (omitted.match(/^Chunk \d+$/gm) || []).length;
+  const hidden = (omitted.match(/^(?:Chunk \d+$|### R?\d+\. .*\n- \*\*(?:Relevance|Linked from|Collection|Type|Id):)/gm) || []).length;
   const results = hidden ? `, ${hidden} more result${hidden === 1 ? "" : "s"} not shown` : "";
   return `[truncated: ${omitted.length} more characters${results}; query HydraDB for the rest]`;
 }
 
+// Cut the sections to `limit` characters together. Each may use half, and what one leaves the
+// other gets, so a long memory result cannot push out the knowledge.
+function fitSections(sections, limit) {
+  const separator = "\n\n";
+  const room = limit - separator.length * (sections.length - 1);
+  const shortest = Math.min(...sections.map((section) => section.length));
+  const share = sections.length > 1 ? Math.max(Math.floor(room / 2), room - shortest) : room;
+  return sections.map((section) => truncateMarked(section, share, blockCutMarker)).join(separator);
+}
+
 export function buildHydraContextBlock({ query, memory, knowledge, errors, maxContextChars }) {
-  const sections = [];
-
-  if (memory?.chunks?.length || memory?.queryPaths?.length || memory?.graphContext?.queryPathsDetailed?.length || memory?.tabularData != null || memory?.warnings?.length) {
-    const section = buildContextString("MEMORY", memory);
-    if (section) {
-      sections.push(section);
-    }
-  }
-
-  if (
-    knowledge?.chunks?.length ||
-    knowledge?.queryPaths?.length ||
-    knowledge?.graphContext?.queryPathsDetailed?.length ||
-    knowledge?.tabularData != null || knowledge?.warnings?.length
-  ) {
-    const section = buildContextString("KNOWLEDGE", knowledge);
-    if (section) {
-      sections.push(section);
-    }
-  }
+  const sections = [["MEMORY", memory], ["KNOWLEDGE", knowledge]]
+    .filter(([, result]) =>
+      usesServerPrompt(result) ||
+      result?.chunks?.length ||
+      result?.queryPaths?.length ||
+      result?.graphContext?.queryPathsDetailed?.length ||
+      result?.tabularData != null ||
+      result?.warnings?.length
+    )
+    // Stored text that holds the block's own tag must not close the block.
+    .map(([label, result]) => buildContextString(label, result).replace(/<(?=\/?hydradb-context>)/gi, "<\u200b"))
+    .filter(Boolean);
 
   if (!sections.length && !(errors || []).length) {
     return "";
@@ -215,11 +233,9 @@ export function buildHydraContextBlock({ query, memory, knowledge, errors, maxCo
   }
 
   const footer = "</hydradb-context>";
-  const maxBodyChars = Math.max(
-    256,
-    (maxContextChars || 7000) - lines.join("\n").length - footer.length - 2
-  );
-  lines.push(truncateMarked(sections.join("\n\n"), maxBodyChars, blockCutMarker));
+  const limit = maxContextChars ?? (usesServerPrompt(memory) || usesServerPrompt(knowledge) ? Infinity : RENDERED_BLOCK_CHARS);
+  const maxBodyChars = Math.max(256, limit - lines.join("\n").length - footer.length - 2);
+  lines.push(fitSections(sections, maxBodyChars));
   lines.push(footer);
   return lines.join("\n");
 }

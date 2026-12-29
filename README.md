@@ -164,6 +164,8 @@ change.
   The default is `memory`.
 - `HYDRADB_AUTO_RECALL` turns recall before each prompt on or off. The default is `true`.
 - `HYDRADB_AUTO_INGEST` turns workspace file sync on or off. The default is `true`.
+- `HYDRADB_MAX_CONTEXT_CHARS` limits the length of the recalled text, in characters. There is no
+  limit by default.
 - `HYDRADB_PLUGIN_CONFIG` is the path to a JSON configuration file. Use an absolute path.
 
 The OpenClaw-prefixed names `HYDRA_OPENCLAW_API_KEY` and `HYDRA_OPENCLAW_TENANT_ID` also work.
@@ -332,7 +334,7 @@ openclaw gateway call memory.awaitIngestion --params '{"timeoutMs": 600000}' --t
   "status": "completed",
   "message": "Ingestion successful",
   "pending": 0,
-  "completed": 12,
+  "completed": 1,
   "failed": 0,
   "errors": [],
   "waitedMs": 41870
@@ -344,11 +346,19 @@ openclaw gateway call memory.awaitIngestion --params '{"timeoutMs": 600000}' --t
 This example saves a short conversation, waits until it is ready, and then asks a question that is
 not saved.
 
-#### Step 1: Send the messages you want to save
+#### Step 1: Turn saving on
+
+Saving is on when the gateway starts. Run this command anyway, because saving may still be off from
+an earlier run.
+
+```bash
+openclaw gateway call memory.setCapture --params '{"enabled": true}' --json
+```
+
+#### Step 2: Send the messages you want to save
 
 Send each message to OpenClaw, in order. Use the same session id for the whole conversation. The
-plugin saves each message together with the reply. You do not need to turn saving on, because it is
-on when the gateway starts.
+plugin saves each message together with the reply.
 
 ```bash
 openclaw agent --session-id conversation-1 --message "My team ships the billing service on Thursdays."
@@ -359,7 +369,7 @@ The plugin keeps the latest 50 turns of each session. A turn is one message and 
 conversation is longer, start a new session id after every 50 turns, for example `conversation-1b`.
 Recall searches all sessions in the database.
 
-#### Step 2: Wait until the conversation is ready
+#### Step 3: Wait until the conversation is ready
 
 ```bash
 openclaw gateway call memory.awaitIngestion --params '{"timeoutMs": 600000}' --timeout 630000 --json
@@ -368,7 +378,7 @@ openclaw gateway call memory.awaitIngestion --params '{"timeoutMs": 600000}' --t
 Go to the next step when `status` is `completed`. If `status` is `timeout`, HydraDB is still
 working. Run the same command again to keep waiting.
 
-#### Step 3: Turn saving off
+#### Step 4: Turn saving off
 
 From here on, the plugin does not save your messages.
 
@@ -376,7 +386,7 @@ From here on, the plugin does not save your messages.
 openclaw gateway call memory.setCapture --params '{"enabled": false}' --json
 ```
 
-#### Step 4: Ask your questions
+#### Step 5: Ask your questions
 
 Use a new session id for each question. OpenClaw then cannot see the earlier messages, so the
 answer comes from the memory.
@@ -385,13 +395,7 @@ answer comes from the memory.
 openclaw agent --session-id question-1 --message "Which day does my team ship the billing service?"
 ```
 
-#### Step 5: Turn saving on again
-
-Do this before you save another conversation.
-
-```bash
-openclaw gateway call memory.setCapture --params '{"enabled": true}' --json
-```
+To save another conversation, start again with step 1.
 
 All conversations in one HydraDB database share one memory. Use a separate database for each
 conversation if they must not mix.

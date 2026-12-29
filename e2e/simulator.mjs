@@ -78,8 +78,10 @@ function okResponse(family, request, overrides) {
     const kind = request.json?.type === "knowledge" ? "knowledge" : "memory";
     const response = clone(FIXTURES.families.query[`ok_${kind}`]);
     if (overrides.queryChunks?.[kind]) {
-      response.body.data.chunks = overrides.queryChunks[kind];
+      const { chunks, llmPrompt } = overrides.queryChunks[kind];
+      response.body.data.chunks = chunks;
       response.body.data.sources = [];
+      response.body.data.llm_prompt = llmPrompt;
     }
     return response;
   }
@@ -107,6 +109,8 @@ function emptyListResponse(family, request) {
   if (family === "query") {
     data.chunks = [];
     data.sources = [];
+    data.graph_context = null;
+    data.llm_prompt = "# Instructions\n\nThis is the response markdown for the query: deploy window\n\nNo results found for this query.\n";
   } else {
     data.results = [];
     data.success_count = 0;
@@ -232,9 +236,12 @@ export async function startSimulator({ slowMs = 3500 } = {}) {
     setStatus(status) {
       overrides.status = status;
     },
-    /** Serve these chunks for good queries of one kind ("memory" or "knowledge"). */
-    setQueryChunks(kind, chunks) {
-      overrides.queryChunks = { ...(overrides.queryChunks || {}), [kind]: chunks };
+    /**
+     * Serve these chunks for good queries of one kind ("memory" or "knowledge"), with this
+     * llm_prompt. Without one the response has none, as from a server that does not send it.
+     */
+    setQueryChunks(kind, chunks, llmPrompt) {
+      overrides.queryChunks = { ...(overrides.queryChunks || {}), [kind]: { chunks, llmPrompt } };
     },
     clear() {
       requests.length = 0;
