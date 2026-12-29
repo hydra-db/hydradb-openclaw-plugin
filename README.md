@@ -9,28 +9,32 @@ The plugin does three things:
 - It saves each completed conversation turn as memory.
 - It syncs the Markdown documents in your workspace into HydraDB.
 
-The plugin also adds two OpenClaw gateway methods. `memory.setCapture` turns saving on and off at
-runtime. `memory.awaitIngestion` waits until HydraDB has finished processing
-everything the plugin saved. Together they let a script load a conversation into memory, wait for
-it, and then ask questions without saving the questions. Evaluation and benchmark harnesses use
-this sequence.
+The plugin also adds two OpenClaw gateway methods, so that a script can control the memory:
+
+- `memory.awaitIngestion` waits until HydraDB has finished processing everything the plugin saved.
+- `memory.setCapture` turns saving off and on.
 
 ## How it works
 
-The plugin registers four OpenClaw hooks:
+The plugin registers these OpenClaw hooks:
 
 - `before_prompt_build` searches HydraDB and adds the results to the start of the prompt.
 - `agent_end` saves the completed turn, which is the user prompt and the assistant reply.
 - `session_start` syncs the workspace documents into HydraDB.
 - `after_tool_call` syncs a file again after a tool whose name contains `write`, `edit`, `create`,
   `save`, or `apply`.
+- `gateway_stop` turns capture on again for a gateway that restarts in the same process.
 
 Recall runs before the model answers. Saving and sync run in the background, so they do not delay
 a reply.
 
-OpenClaw gives the `agent_end` hook the conversation messages only when you allow it. Without
-`plugins.entries.hydradb.hooks.allowConversationAccess: true`, the plugin saves no turns. Recall
-and workspace sync work without it. The [Install](#install) section shows how to set it.
+The plugin needs the OpenClaw setting
+`plugins.entries.hydradb.hooks.allowConversationAccess: true`. Without it, OpenClaw does not load
+the plugin when the gateway starts, so nothing is recalled, saved, or synced. The
+[Install](#install) section shows how to set it.
+
+The workspace is the folder in which the gateway was started. The sync uploads the Markdown
+documents of that folder, so start the gateway in your project and not in your home folder.
 
 HydraDB processes saved memory after it accepts it. A saved turn can take some time to become
 searchable, and longer to be fully processed. The `memory.awaitIngestion` method waits for that
@@ -81,13 +85,18 @@ EOF
 The plugin does not read credentials from the OpenClaw plugin config block
 (`plugins.entries.hydradb.config`). Use the environment.
 
-### Allow turn capture
+### Allow conversation access
 
-Turn capture needs conversation access. Without this setting, the plugin saves no turns.
+This setting is required. The plugin reads your prompts and the replies, and OpenClaw loads such a
+plugin at gateway start only when you allow it.
 
 ```bash
 openclaw config set plugins.entries.hydradb.hooks.allowConversationAccess true --strict-json
 ```
+
+Without this setting, OpenClaw does not load the plugin when the gateway starts. Nothing is
+recalled or saved, and `memory.setCapture` and `memory.awaitIngestion` answer `unknown method`.
+OpenClaw logs no warning, and `openclaw plugins list` still shows the plugin as enabled.
 
 The command writes this block to `~/.openclaw/openclaw.json`. You can also add it by hand.
 
@@ -179,8 +188,9 @@ modes are the same as in the other HydraDB plugins, and [`CONTRACT.md`](CONTRACT
 
 ### Automatic recall and capture
 
-After you install and restart the gateway, every agent turn uses the plugin. Recall runs before
-each prompt. Capture saves each turn after the reply, when conversation access is allowed.
+After you allow conversation access and restart the gateway, every agent turn uses the plugin.
+Recall runs before each prompt. Capture saves each turn after the reply. A turn whose agent run
+failed is not saved.
 
 ### Skills
 
@@ -200,8 +210,8 @@ The canonical slash commands are `/hydradb-query`, `/hydradb-ingest`, `/hydradb-
 
 A script can control the plugin through the gateway. Call
 `memory.setCapture` to stop saving while you ask questions that must not become memory. Call
-`memory.awaitIngestion` to wait until HydraDB has processed what the plugin saved, so that a
-question asked right after a replay can find it.
+`memory.awaitIngestion` to wait until HydraDB has processed what the plugin saved, so that your
+next question can find it.
 
 ```bash
 openclaw gateway call memory.setCapture --params '{"enabled": false}' --json
@@ -215,12 +225,27 @@ The [Gateway methods](#gateway-methods) section describes both methods in full.
 The plugin adds two gateway methods. Call them with `openclaw gateway call` or any gateway client
 that has the `operator.write` scope.
 
-If the gateway answers `unknown method: memory.setCapture`, the installed plugin is an older
-version without these methods. Run `openclaw plugins update hydradb` and restart the gateway.
+If the gateway answers `unknown method: memory.setCapture`, it did not load the plugin, or it
+loaded an older version without these methods. First check that
+`plugins.entries.hydradb.hooks.allowConversationAccess` is `true`, as described in
+[Install](#install). Then run `openclaw plugins update hydradb` and restart the gateway.
 
-The setting belongs to one gateway process. Send the agent turns through that same gateway. A turn
-that `openclaw agent --local` runs in its own process does not see the setting, and
-`memory.awaitIngestion` does not wait for its reply.
+`openclaw gateway call` asks the gateway for more scopes than `openclaw agent` does. On some
+OpenClaw versions, for example 2026.6.35, the call then stops with
+`pairing required: device is asking for more scopes than currently approved` on a machine where
+`openclaw agent` ran first. To avoid this, run `openclaw gateway call` once before the first
+`openclaw agent`. If you already see the error, run `openclaw dashboard` and approve the pending
+device on the Nodes page. `openclaw devices approve` does not help here, because that command
+replaces the pending request with a new one.
+
+The capture setting belongs to one gateway process. Send the agent turns through that same
+gateway. A turn that `openclaw agent --local` runs in its own process does not see the setting, so
+it is saved also when capture is off, and `memory.awaitIngestion` does not wait for its reply.
+
+Some OpenClaw versions, for example 2026.6.35, also run a turn in the `openclaw agent` process
+when the gateway cannot be reached. A question can then be saved although capture is off. To notice
+this, call `openclaw agent` with `--json` and check the reply. For such a turn, `meta.transport` is
+`embedded` and `meta.fallbackFrom` is `gateway`.
 
 ### `memory.setCapture`
 
@@ -258,35 +283,41 @@ until the time limit passes.
 
 The method does these steps within one time limit:
 
-1. It waits for turns that started with capture on and whose reply has not reached the plugin yet.
-   If a reply does not arrive within about 10 seconds, the method counts that turn as failed. The
-   usual cause is a missing `plugins.entries.hydradb.hooks.allowConversationAccess: true`.
-2. It waits for the background saves that started before the call.
-3. It retries conversation saves that failed earlier and are still queued, for the sessions that
-   had a turn in this gateway process. A workspace file that failed to sync is not retried here
-   and is not counted. The next workspace sync sends it again.
+1. It waits for turns that started with capture on and have not ended yet. A turn that has still
+   not ended when the time limit passes is pending. When the next turn of the same session has
+   started, the method waits only about 10 seconds longer for the earlier one.
+2. It waits for the saves and workspace syncs that run in the background.
+3. It sends saves that failed again. After a network error, or a 429 or 5xx answer from HydraDB, it
+   tries until the time limit passes. Any other 4xx answer is final. A workspace sync that failed
+   runs again too, and is a failure when it still cannot be completed.
 4. It checks the processing status of each saved item in HydraDB every second. An item is done
    only when its status is `completed`.
 
-When the params are valid, the plugin is configured, and HydraDB accepts the key, the call itself
-always succeeds. Read `status` to learn the result:
+A call covers what the plugin was asked to save before the call. Turns that other sessions start
+later do not make it longer. The reply comes at most about 2 seconds after the time limit.
+
+When the params are valid and HydraDB can be used, the call itself always succeeds. Read `status`
+to learn the result:
 
 - `completed` means everything is processed. `ok` is `true`, `pending` is `0`, and `message` is
   `"Ingestion successful"`. A call with nothing to wait for also returns `completed`.
 - `failed` means nothing is pending, but at least one item failed or could not be saved. `errors`
   lists each one as `{ "id", "code", "message" }`.
-- `timeout` means the time limit passed first. `pending` counts the items left. The next call
-  waits for them again, also after a gateway restart.
+- `timeout` means the time limit passed first. `pending` counts everything that is not known to be
+  finished: items in processing, saves that did not work yet, and turns that have not ended. The
+  next call waits for them again. Saves and items in processing are kept for 24 hours, also across
+  a gateway restart.
 
-A call returns an error with code `UNAVAILABLE` when the plugin has no API key or database, or
-when HydraDB answers the status check with 401 or 403. If HydraDB already rejected the key when
-the plugin saved a turn, the reply has the status `failed`, and `errors` contains the HydraDB
-error.
+A call returns an error with code `UNAVAILABLE` when HydraDB cannot be used:
 
-An item that HydraDB finished, successfully or with an error, is reported once and is not in the
-next reply. A conversation save that failed stays queued. The next call retries it, and reports it
-again if it still fails. You can run several calls at the same time. Each finished item is then
-counted in only one of the replies.
+- The plugin has no API key or database.
+- HydraDB answers a save or a status check with 401 or 403.
+- HydraDB answers a status check with another 4xx, for example because the database does not exist.
+- The plugin's own process stopped without an answer.
+
+A finished or failed item is reported once and is not in the next reply. If the caller disconnects
+before the reply, the next call reports it. You can run several calls at the same time. Each of
+them reports every item that it covers.
 
 `openclaw gateway call` stops waiting after 10 seconds by default. Set `--timeout` longer than
 `timeoutMs`, or the command stops before the method replies.
@@ -308,42 +339,69 @@ openclaw gateway call memory.awaitIngestion --params '{"timeoutMs": 600000}' --t
 }
 ```
 
-### Replay a conversation and then ask questions
+### Save a conversation, then ask questions about it
 
-This sequence loads a conversation into memory and then asks questions about it without saving
-the questions. Turn conversation access on before you start.
+This example saves a short conversation, waits until it is ready, and then asks a question that is
+not saved.
 
-1. Replay the conversation through the gateway. Capture is on, so the plugin saves each turn.
-2. Call `memory.awaitIngestion` and check that `status` is `completed`. If it is `timeout`, call
-   it again.
-3. Call `memory.setCapture` with `enabled` set to `false`.
-4. Ask the questions. Recall still works, so the answers can use the replayed conversation.
-5. Call `memory.setCapture` with `enabled` set to `true` before the next conversation.
+#### Step 1: Send the messages you want to save
+
+Send each message to OpenClaw, in order. Use the same session id for the whole conversation. The
+plugin saves each message together with the reply. You do not need to turn saving on, because it is
+on when the gateway starts.
 
 ```bash
-# 1. Replay the conversation. Send each turn of the conversation in order.
-openclaw agent --session-id replay-1 --message "My team ships the billing service on Thursdays."
-openclaw agent --session-id replay-1 --message "We moved the billing database to Postgres 16 last month."
+openclaw agent --session-id conversation-1 --message "My team ships the billing service on Thursdays."
+openclaw agent --session-id conversation-1 --message "We moved the billing database to Postgres 16 last month."
+```
 
-# 2. Wait until HydraDB has processed the replayed turns.
+The plugin keeps the latest 50 turns of each session. A turn is one message and its reply. If a
+conversation is longer, start a new session id after every 50 turns, for example `conversation-1b`.
+Recall searches all sessions in the database.
+
+#### Step 2: Wait until the conversation is ready
+
+```bash
 openclaw gateway call memory.awaitIngestion --params '{"timeoutMs": 600000}' --timeout 630000 --json
+```
 
-# 3. Stop saving.
+Go to the next step when `status` is `completed`. If `status` is `timeout`, HydraDB is still
+working. Run the same command again to keep waiting.
+
+#### Step 3: Turn saving off
+
+From here on, the plugin does not save your messages.
+
+```bash
 openclaw gateway call memory.setCapture --params '{"enabled": false}' --json
+```
 
-# 4. Ask the questions.
+#### Step 4: Ask your questions
+
+Use a new session id for each question. OpenClaw then cannot see the earlier messages, so the
+answer comes from the memory.
+
+```bash
 openclaw agent --session-id question-1 --message "Which day does my team ship the billing service?"
+```
 
-# 5. Save again before the next conversation.
+#### Step 5: Turn saving on again
+
+Do this before you save another conversation.
+
+```bash
 openclaw gateway call memory.setCapture --params '{"enabled": true}' --json
 ```
 
+All conversations in one HydraDB database share one memory. Use a separate database for each
+conversation if they must not mix.
+
 ## Compatibility
 
-The plugin was tested against OpenClaw 2026.6.35. It installs and loads, the
-`before_prompt_build`, `after_tool_call`, and `session_start` hooks register, and a live
-`openclaw agent` turn with the Claude provider answered from recalled HydraDB context. Turn
-capture through `agent_end` needs the `allowConversationAccess` setting described in
+The plugin was tested against OpenClaw 2026.6.35 and 2026.12.23. On both versions it installs and
+loads, recalled HydraDB context reaches the model, completed turns are saved, and the two gateway
+methods answer. On 2026.6.35, a live `openclaw agent` turn with the Claude provider also answered
+from recalled HydraDB context. The plugin needs the `allowConversationAccess` setting described in
 [Install](#install).
 
 ## HydraDB API
