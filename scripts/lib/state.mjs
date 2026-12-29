@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
+
 const DEFAULT_STATE = {
   version: 1,
   files: {},
@@ -258,6 +259,15 @@ async function readPending(file) {
 //   acceptedAt  when HydraDB last accepted the id
 //   unsent      the newest text of the id is not accepted yet
 //   error       { code, message }: the id cannot be saved, kept until a caller was told
+// HydraDB can drop a save that arrives while it processes the one before it, and then report
+// `completed` for the older text, or an error (ENG-5738). A memory of a session saved like that has also:
+//   overlaps    the save before this one is not known to be finished
+//   newest      { title, text }: what was sent, until search has found its last turn
+//   missedAt    when search first did not find it
+//   resend      it is unsent because HydraDB dropped it, so `newest` is sent once more
+//   hadError    `resend` because of an error: the save before that one can still be in processing
+// When HydraDB has the fix, search always finds the last turn and nothing is sent again. These
+// fields, markMissing() and checkNewest() in plugin.mjs can then be removed.
 const PENDING_INGEST = "pending-ingest.json";
 const PENDING_INGEST_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -302,13 +312,33 @@ async function updatePendingIngest(dataDir, { database, collection }, ids, chang
 
 /** Record ids whose newest text is about to be sent. */
 export async function markUnsent(dataDir, scope, ids) {
-  await updatePendingIngest(dataDir, scope, ids, (entry) => ({ ...entry, unsent: true, error: undefined }));
+  await updatePendingIngest(dataDir, scope, ids, (entry) => ({ ...entry, unsent: true, error: undefined, resend: undefined, hadError: undefined, overlaps: Boolean(entry) }));
 }
 
-/** Record ids whose newest text HydraDB just accepted. */
-export async function markAccepted(dataDir, scope, ids) {
+/** Record ids whose newest text HydraDB just accepted; `texts` has the { title, text } of session memories by id. */
+export async function markAccepted(dataDir, scope, ids, texts = new Map()) {
   const acceptedAt = new Date().toISOString();
-  await updatePendingIngest(dataDir, scope, ids, (entry) => ({ since: entry?.since, acceptedAt }));
+  await updatePendingIngest(dataDir, scope, ids, (entry, id) => {
+    // The save before a resend is finished, except after an error, so one is enough.
+    const canBeDropped = entry?.hadError || (!entry?.resend && (entry?.overlaps || entry?.acceptedAt));
+    return { since: entry?.since, acceptedAt, hadError: entry?.hadError, newest: canBeDropped ? texts.get(id) : undefined };
+  });
+}
+
+/**
+ * Record that HydraDB does not have the newest text of `entries`, as they were read. After `graceMs`,
+ * as search can be a little behind the status, the text is unsent again. With `hadError`, their save
+ * ended with an error.
+ */
+export async function markMissing(dataDir, scope, entries, { graceMs = 0, hadError } = {}) {
+  const readAs = new Map(entries.map((entry) => [entry.id, entry]));
+  const now = Date.now();
+  await updatePendingIngest(dataDir, scope, [...readAs.keys()], (entry, id) => {
+    // Another call or a new turn sends it, or has sent it, meanwhile.
+    if (!entry || entry.unsent || entry.acceptedAt !== readAs.get(id).acceptedAt) return entry;
+    const missedAt = entry.missedAt ?? now;
+    return { ...entry, missedAt, ...(now - missedAt >= graceMs ? { unsent: true, resend: true, hadError } : {}) };
+  });
 }
 
 /** Record that an id cannot be saved. */

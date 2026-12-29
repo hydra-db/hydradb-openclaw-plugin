@@ -63,12 +63,54 @@ function derivedError(family, result) {
   return template;
 }
 
-function okResponse(family, request, overrides) {
+/** Split a text as HydraDB does: before its Markdown headings, into chunks of at most 1000 characters. */
+function chunksOf(text) {
+  const chunks = [""];
+  for (const section of text.split(/(?=\n#)/).flatMap((part) => part.match(/[^]{1,1000}/g) ?? [])) {
+    if (chunks.at(-1).length + section.length > 1000) chunks.push("");
+    chunks[chunks.length - 1] += section;
+  }
+  return chunks;
+}
+
+/**
+ * The memories a simulator holds. With `processingMs`, a save is in processing for that long, and
+ * search finds the text before it meanwhile. With `isDropping`, it has the bug of ENG-5738: a save
+ * that arrives while the one before it is in processing is accepted and never found by search.
+ */
+function createMemories() {
+  const saved = new Map();
+  const memories = {
+    processingMs: 0,
+    isDropping: false,
+    isProcessing: (id) => Date.now() < saved.get(id)?.doneAt,
+    save(id, text) {
+      if (memories.isDropping && memories.isProcessing(id)) return;
+      saved.set(id, { text, before: memories.textOf(id), doneAt: Date.now() + memories.processingMs });
+    },
+    finish() {
+      for (const save of saved.values()) save.doneAt = Date.now();
+    },
+    textOf: (id) => (memories.isProcessing(id) ? saved.get(id).before : saved.get(id)?.text) ?? "",
+    /** The chunks of every memory that holds the query. */
+    search: (query) =>
+      [...saved.keys()].filter((id) => memories.textOf(id).includes(query)).flatMap((id) =>
+        chunksOf(memories.textOf(id)).map((text, index) => ({ chunk_uuid: `${id}_chunk_${index}`, id, chunk_content: `${text}\n\nExtra context: none.` }))
+      ),
+    clear() {
+      saved.clear();
+      Object.assign(memories, { processingMs: 0, isDropping: false });
+    }
+  };
+  return memories;
+}
+
+function okResponse(family, request, overrides, memories) {
   if (family === "status") {
     const ids = String(request.query.ids || "").split(",").filter(Boolean);
     const statuses = ids.map((id) => ({
       id,
-      indexing_status: "completed",
+      indexing_status: memories.isProcessing(id) ? "processing" : "completed",
       error_code: "",
       message: "Processing status retrieved successfully",
       ...overrides.status?.(id)
@@ -84,12 +126,14 @@ function okResponse(family, request, overrides) {
       response.body.data.sources = [];
       response.body.data.llm_prompt = llmPrompt;
     }
+    if (kind === "memory") response.body.data.chunks.push(...memories.search(request.json?.query));
     return response;
   }
   if (family === "ingest") {
     const kind = request.form?.type === "knowledge" ? "knowledge" : "memory";
     const response = clone(FIXTURES.families.ingest[`ok_${kind}`]);
     const items = JSON.parse((kind === "knowledge" ? request.form?.app_knowledge : request.form?.memories) || "[]");
+    if (kind === "memory") for (const item of items) memories.save(item.source_id, item.text ?? "");
     const template = response.body.data.results[0];
     response.body.data.results = items.map((item) => ({ ...template, id: item.id ?? item.source_id, title: item.title ?? template.title }));
     response.body.data.success_count = items.length;
@@ -105,7 +149,7 @@ function okResponse(family, request, overrides) {
 }
 
 function emptyListResponse(family, request) {
-  const response = okResponse(family, request, {});
+  const response = okResponse(family, request, {}, createMemories());
   const data = response.body.data;
   if (family === "query") {
     data.chunks = [];
@@ -162,6 +206,7 @@ export async function startSimulator({ slowMs = 3500 } = {}) {
   const requests = [];
   const plan = {};
   const overrides = {};
+  const memories = createMemories();
   const sockets = new Set();
 
   const server = http.createServer(async (req, res) => {
@@ -187,7 +232,7 @@ export async function startSimulator({ slowMs = 3500 } = {}) {
       return;
     }
     if (!resultName) {
-      send(okResponse(family, request, overrides));
+      send(okResponse(family, request, overrides, memories));
       return;
     }
 
@@ -197,7 +242,7 @@ export async function startSimulator({ slowMs = 3500 } = {}) {
         req.socket.destroy();
         return;
       case "timeout":
-        setTimeout(() => send(okResponse(family, request, overrides)), slowMs);
+        setTimeout(() => send(okResponse(family, request, overrides, memories)), slowMs);
         return;
       case "non_json":
         send({ status: 200, headers: { "content-type": "text/html; charset=utf-8" }, body: "<html><body>upstream gateway page</body></html>" });
@@ -245,8 +290,19 @@ export async function startSimulator({ slowMs = 3500 } = {}) {
     setQueryChunks(kind, chunks, llmPrompt) {
       overrides.queryChunks = { ...(overrides.queryChunks || {}), [kind]: { chunks, llmPrompt } };
     },
+    /**
+     * Process each save from now on for `processingMs`, or with Infinity until finishProcessing(),
+     * and with `isDropping` drop those that arrive meanwhile.
+     */
+    setProcessing(processingMs, { isDropping = false } = {}) {
+      Object.assign(memories, { processingMs, isDropping });
+    },
+    finishProcessing: () => memories.finish(),
+    /** The text of a memory that search finds. */
+    textOf: (id) => memories.textOf(id),
     clear() {
       requests.length = 0;
+      memories.clear();
       for (const key of Object.keys(plan)) delete plan[key];
       for (const key of Object.keys(overrides)) delete overrides[key];
     },

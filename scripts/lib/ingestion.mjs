@@ -5,8 +5,8 @@
 //
 // What is saved but not finished is kept in pending-ingest.json (see state.mjs), so it survives
 // this process. awaitCompletion() works on it in short engine runs (`plugin.mjs ingestion`):
-// list what is not finished, poll its status, send what is not accepted yet, and forget what a
-// caller was told.
+// list what is not finished, poll its status, send what is not accepted yet or was dropped by
+// HydraDB, and forget what a caller was told.
 
 import { extractVisibleText } from "./sanitize.mjs";
 

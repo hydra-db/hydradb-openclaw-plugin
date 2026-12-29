@@ -468,7 +468,8 @@ export class HydraClient {
     baseUrl = DEFAULT_API_BASE,
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     writeTimeoutMs = DEFAULT_WRITE_TIMEOUT_MS,
-    // Called with the ids of every ingest the API accepted, and of every confirmed delete.
+    // Called with the ids of every ingest the API accepted (and the memories sent), and of every
+    // confirmed delete.
     onAccepted,
     onDeleted,
     // Test seams only (never set in production): inject a capturing fetch or a
@@ -514,6 +515,15 @@ export class HydraClient {
     );
   }
 
+  /** The text of each chunk of memory `id` that a search for `query` finds, as HydraDB stores it. */
+  async findInMemory(id, query, options = {}) {
+    const { chunks } = await this._hydra.context.query(
+      { query, kind: "memory", mode: "fast", maxResults: options.maxResults, graphContext: false },
+      { timeoutMs: options.timeoutMs ?? this.requestTimeoutMs }
+    );
+    return (chunks ?? []).filter((chunk) => chunk.id === id).map((chunk) => String(chunk.chunk_content));
+  }
+
   async recallKnowledge(query, options = {}) {
     return normalizeRetrievalResponse(
       await this._hydra.context.query(
@@ -543,7 +553,7 @@ export class HydraClient {
       },
       { timeoutMs: options.timeoutMs ?? this.writeTimeoutMs }
     );
-    return this.accepted({ ...classifyIngestion(requestedIds, data), data });
+    return this.accepted({ ...classifyIngestion(requestedIds, data), data }, memories);
   }
 
   async addTextMemory(text, options = {}) {
@@ -603,18 +613,18 @@ export class HydraClient {
     return this.accepted({ ...classifyIngestion(requestedIds, data), data });
   }
 
-  async accepted(result) {
-    await this.notify(this.onAccepted, result.acceptedIds);
+  async accepted(result, memories = []) {
+    await this.notify(this.onAccepted, result.acceptedIds, memories);
     return result;
   }
 
   // A failure to record the ids must not turn a stored write or a delete into a failed one.
-  async notify(listener, ids) {
+  async notify(listener, ids, memories) {
     if (!listener || !ids?.length) {
       return;
     }
     try {
-      await listener(ids);
+      await listener(ids, memories);
     } catch {
       // the request itself succeeded
     }
