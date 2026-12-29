@@ -71,6 +71,9 @@ function mergeSession(previous, next) {
   if (Array.isArray(turns.value)) {
     merged.turns = turns.value;
     merged.turnsUpdatedAt = turns.timestamp || "";
+    // They say which part of the session these turns are, see session-parts.mjs.
+    const { firstTurn, unsavedParts } = turns.value === next?.turns ? next : previous;
+    Object.assign(merged, { firstTurn, unsavedParts });
   }
 
   const lastCapture = chooseVersionedField(

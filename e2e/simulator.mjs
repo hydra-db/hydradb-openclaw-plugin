@@ -169,8 +169,9 @@ export async function startSimulator({ slowMs = 3500 } = {}) {
     request.family = family;
     requests.push(request);
 
-    const resultName = family ? plan[family]?.name : undefined;
-    if (resultName && plan[family].times != null && --plan[family].times <= 0) delete plan[family];
+    const planned = plan[family]?.matches(request) ? plan[family] : undefined;
+    const resultName = planned?.name;
+    if (planned?.times != null && --planned.times <= 0) delete plan[family];
     const send = ({ status, headers, body }) => {
       if (res.destroyed) {
         return;
@@ -223,13 +224,13 @@ export async function startSimulator({ slowMs = 3500 } = {}) {
     requests,
     /**
      * Answer `family` with the named result from RESULTS, or the recorded good answer when null;
-     * with `times`, only that many requests get it.
+     * with `times`, only that many requests get it, and with `matches`, only those it is true for.
      */
-    setResult(family, resultName, times) {
+    setResult(family, resultName, times, matches = () => true) {
       if (resultName == null) {
         delete plan[family];
       } else {
-        plan[family] = { name: resultName, times };
+        plan[family] = { name: resultName, times, matches };
       }
     },
     /** `status(id)` returns the fields that override a status entry's `indexing_status: "completed"`. */

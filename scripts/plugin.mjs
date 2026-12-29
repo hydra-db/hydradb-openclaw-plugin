@@ -16,6 +16,7 @@ import {
   HydraClient
 } from "./lib/hydra-client.mjs";
 import { redactSecrets, wasRedacted } from "./lib/sanitize.mjs";
+import { addTurn, dropPart, markPartSaved, sessionIdOfPart, sessionParts } from "./lib/session-parts.mjs";
 import {
   addPendingSyncPaths,
   forgetPendingIngest,
@@ -241,47 +242,9 @@ function currentSessionState(state, sessionId) {
   return created;
 }
 
-// A session's memory holds its last turns, up to this many.
-const MAX_SESSION_TURNS = 50;
-
-function appendTurn(session, turn) {
-  const turns = Array.isArray(session.turns) ? session.turns : [];
-  turns.push(turn);
-  session.turns = turns.slice(-MAX_SESSION_TURNS);
-  session.turnsUpdatedAt = turn.savedAt || new Date().toISOString();
-}
-
 function resolveSessionId(args, state) {
   const explicit = args.find((arg) => !arg.startsWith("--")) || "";
   return explicit || state.lastSessionId || "";
-}
-
-function renderSessionTranscript(sessionId, session, workspaceName) {
-  const turns = Array.isArray(session.turns) ? session.turns : [];
-  const header = [
-    `# ${HOST.name} session`,
-    ``,
-    `session_id: ${sessionId}`,
-    `workspace: ${workspaceName}`,
-    `turn_count: ${turns.length}`
-  ];
-
-  const body = turns.flatMap((turn, index) => [
-    ``,
-    `## Turn ${index + 1}`,
-    ``,
-    `### User`,
-    turn.user,
-    ``,
-    `### Assistant`,
-    turn.assistant
-  ]);
-
-  return [...header, ...body].join("\n").trim();
-}
-
-function sessionMemorySourceId(sessionId) {
-  return `claude-session:${sessionId}:memory`;
 }
 
 async function performRecall(client, config, query) {
@@ -369,27 +332,34 @@ async function autoCaptureTurn({ client, configResult, sessionId, userPrompt, as
   assertIngestAccepted(result, "conversation capture");
 }
 
-async function autoUpsertSession({ client, configResult, sessionId, session }) {
-  const transcript = renderSessionTranscript(sessionId, session, configResult.workspaceName);
-  const transcriptHash = digest(transcript);
-  if (session.lastSessionTranscriptHash === transcriptHash) {
-    return false;
-  }
-
-  const result = await client.addTextMemory(transcript, {
+async function sendPart({ client, configResult }, session, part) {
+  const result = await client.addTextMemory(part.text, {
     infer: true,
     isMarkdown: true,
-    title: `${HOST.name} session ${sessionId}`,
+    title: part.title,
     userName: configResult.config.userName || undefined,
     customInstructions:
       configResult.config.memoryCustomInstructions || DEFAULT_MEMORY_CAPTURE_INSTRUCTIONS,
-    sourceId: sessionMemorySourceId(sessionId)
+    sourceId: part.id
   });
-  assertIngestAccepted(result, "session upsert");
+  assertIngestAccepted(result, "session save");
+  markPartSaved(session, part);
+}
 
-  session.lastSessionTranscriptHash = transcriptHash;
-  session.lastSessionTranscriptUpdatedAt = new Date().toISOString();
-  return true;
+/**
+ * Send parts of a session, each as its own memory. What HydraDB does not accept is kept and can
+ * be sent again, except a full part that it rejects for good: that one never changes.
+ * @returns the error of each part that was not accepted
+ */
+async function sendParts(runtime, session, parts) {
+  const sends = await Promise.allSettled(parts.map((part) => sendPart(runtime, session, part)));
+  const errors = [];
+  for (const [index, { reason }] of sends.entries()) {
+    if (!reason) continue;
+    errors.push(reason);
+    if (!parts[index].isCurrent && isRejection(reason)) await rejectSource(runtime, session, parts[index].id, reason);
+  }
+  return errors;
 }
 
 const MAX_PENDING_CAPTURES = 50;
@@ -738,11 +708,9 @@ async function handleStop() {
     return;
   }
 
-  appendTurn(session, {
-    user: userPrompt,
-    assistant: assistantText,
-    savedAt: now
-  });
+  const { workspaceName } = configResult;
+  const turn = { user: userPrompt, assistant: assistantText, savedAt: now };
+  const droppedParts = addTurn(sessionId, session, turn, workspaceName);
 
   const { captureMode } = configResult.config;
   const saves = Boolean(client) && captureMode !== "off";
@@ -767,11 +735,16 @@ async function handleStop() {
     return;
   }
 
+  const unsavedParts = upsertsSession ? sessionParts(sessionId, session, workspaceName).filter((part) => !part.isSaved) : [];
   try {
-    await markUnsent(dataDir, ingestScope(configResult.config), [
+    const scope = ingestScope(configResult.config);
+    await markUnsent(dataDir, scope, [
       ...(capturesTurn ? (session.pendingCaptures || []).map((pending) => pending.sourceId) : []),
-      ...(upsertsSession ? [sessionMemorySourceId(sessionId)] : [])
+      ...unsavedParts.map((part) => part.id)
     ]);
+    for (const id of upsertsSession ? droppedParts : []) {
+      await markRejected(dataDir, scope, id, { code: "SAVE_FAILED", message: "HydraDB did not accept it, and too many newer turns of the session are waiting" });
+    }
   } catch {
     // the saves below still run; only awaitCompletion() cannot retry them
   }
@@ -779,9 +752,7 @@ async function handleStop() {
     if (capturesTurn) {
       await flushPendingCaptures({ client, configResult, session });
     }
-    if (upsertsSession) {
-      await autoUpsertSession({ client, configResult, sessionId, session });
-    }
+    await sendParts(runtime, session, unsavedParts);
   } catch {
     // keep the remaining pending captures so the next stop retries them
   }
@@ -828,10 +799,12 @@ async function handlePostToolUse() {
 
 const isRetryableError = (error) => error.status == null || error.status === 429 || error.status >= 500;
 const isRefusedKey = (error) => error.status === 401 || error.status === 403;
+/** HydraDB will not accept this source, however often it is sent. */
+const isRejection = (error) => !isRetryableError(error) && !isRefusedKey(error);
 
 /** The session a source id belongs to; null for a synced file or a note. */
 function sessionIdOf(sourceId) {
-  return /^claude-session:(.*):memory$/.exec(sourceId)?.[1] ?? /^claude-turn:(.*):\d+$/.exec(sourceId)?.[1] ?? null;
+  return sessionIdOfPart(sourceId) ?? /^claude-turn:(.*):\d+$/.exec(sourceId)?.[1] ?? null;
 }
 
 /** Every id the plugin was asked to save and has not seen finished. */
@@ -937,7 +910,14 @@ async function pollSources({ dataDir, configResult }, input) {
   }
 }
 
-/** Send a queued turn or a session's current transcript. */
+/** Report a rejected source once, and do not send it again. */
+async function rejectSource({ dataDir, configResult }, session, id, error) {
+  await markRejected(dataDir, ingestScope(configResult.config), id, { code: "SAVE_FAILED", message: redactSecrets(error.message) });
+  session.pendingCaptures = session.pendingCaptures?.filter((capture) => capture.sourceId !== id);
+  dropPart(session, id);
+}
+
+/** Send a queued turn or a part of a session. */
 async function sendSource({ client, configResult, state }, sessionId, id) {
   const session = state.sessions[sessionId];
   const pending = session?.pendingCaptures?.find((capture) => capture.sourceId === id);
@@ -946,8 +926,11 @@ async function sendSource({ client, configResult, state }, sessionId, id) {
     session.pendingCaptures = session.pendingCaptures.filter((capture) => capture !== pending);
     return;
   }
-  const isTranscript = id === sessionMemorySourceId(sessionId) && session?.turns?.length;
-  if (isTranscript && (await autoUpsertSession({ client, configResult, sessionId, session }))) return;
+  const part = sessionParts(sessionId, session, configResult.workspaceName).find((candidate) => candidate.id === id);
+  if (part && !part.isSaved) {
+    await sendPart({ client, configResult }, session, part);
+    return;
+  }
   // Its text was sent before, or is not kept here any more. The next status read tells.
   await client.accepted({ acceptedIds: [id] });
 }
@@ -977,10 +960,7 @@ async function saveSources({ client, dataDir, configResult }, { session_id: sess
         retry.push({ id, message });
         continue;
       }
-      // Rejected for good: it is reported once and not sent again.
-      await markRejected(dataDir, scope, id, { code: "SAVE_FAILED", message });
-      const session = state.sessions[sessionId];
-      session.pendingCaptures = session.pendingCaptures?.filter((capture) => capture.sourceId !== id);
+      await rejectSource({ dataDir, configResult }, state.sessions[sessionId], id, error);
     }
   }
   if (JSON.stringify(state.sessions[sessionId]) !== before) {
@@ -1179,43 +1159,26 @@ async function handleSaveSession(args) {
   }
 
   const session = runtime.state.sessions[sessionId];
-  const turns = Array.isArray(session?.turns) ? session.turns : [];
-  if (!turns.length) {
+  const parts = sessionParts(sessionId, session, runtime.configResult.workspaceName);
+  if (!parts.length) {
     throw new Error(`no stored turns found for session ${sessionId}`);
   }
 
-  const transcript = renderSessionTranscript(
-    sessionId,
-    session,
-    runtime.configResult.workspaceName
-  );
+  const [error] = await sendParts(runtime, session, parts);
+  await writeState(runtime.dataDir, runtime.state);
+  if (error) {
+    throw error;
+  }
 
-  const saved = await runtime.client.addTextMemory(transcript, {
-    infer: true,
-    isMarkdown: true,
-    title: `${HOST.name} session ${sessionId}`,
-    userName: runtime.configResult.config.userName || undefined,
-    customInstructions:
-      runtime.configResult.config.memoryCustomInstructions ||
-      DEFAULT_MEMORY_CAPTURE_INSTRUCTIONS,
-    sourceId: sessionMemorySourceId(sessionId)
-  });
-  assertIngestAccepted(saved, "save-session");
-
-  const payload = {
-    sessionId,
-    turnCount: turns.length,
-    sourceId: sessionMemorySourceId(sessionId)
-  };
-
+  const { id: sourceId, lastTurn: turnCount } = parts.at(-1);
   if (jsonMode) {
-    emitJson(payload);
+    emitJson({ sessionId, turnCount, sourceId });
     return;
   }
 
-  process.stdout.write(
-    `Stored session ${sessionId} in HydraDB as one upserted memory with ${turns.length} turns.\n`
-  );
+  const what = parts.length > 1 ? `${parts.length} upserted memories` : "one upserted memory";
+  const which = parts[0].firstTurn > 1 ? `turns ${parts[0].firstTurn}-${turnCount}` : `${turnCount} turns`;
+  process.stdout.write(`Stored session ${sessionId} in HydraDB as ${what} with ${which}.\n`);
 }
 
 function renderRecallText(result) {
