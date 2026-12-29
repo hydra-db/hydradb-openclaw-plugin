@@ -241,10 +241,13 @@ function currentSessionState(state, sessionId) {
   return created;
 }
 
-function appendTurn(session, turn, limit = 40) {
+// A session's memory holds its last turns, up to this many.
+const MAX_SESSION_TURNS = 50;
+
+function appendTurn(session, turn) {
   const turns = Array.isArray(session.turns) ? session.turns : [];
   turns.push(turn);
-  session.turns = turns.slice(-limit);
+  session.turns = turns.slice(-MAX_SESSION_TURNS);
   session.turnsUpdatedAt = turn.savedAt || new Date().toISOString();
 }
 

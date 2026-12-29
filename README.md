@@ -148,9 +148,9 @@ change.
 - `HYDRADB_BASE_URL` is the API base URL. The default is `https://api.hydradb.com`.
 - `HYDRADB_SEARCH_MODE` is what recall searches: `memory`, `knowledge`, or `both`. The default is
   `memory`.
-- `HYDRADB_CAPTURE_MODE` is how turns are saved. `session-upsert` keeps one memory per session and
-  updates it after each turn. `turn` saves one memory per turn. `both` does both, and `off` saves
-  no turns. The default is `session-upsert`.
+- `HYDRADB_CAPTURE_MODE` is how turns are saved. `session-upsert` keeps one memory per session,
+  with its last 50 turns, and updates it after each turn. `turn` saves one memory per turn. `both`
+  does both, and `off` saves no turns. The default is `session-upsert`.
 - `HYDRADB_INGESTION_MODE` is how workspace files are synced: `memory`, `knowledge`, or `auto`.
   The default is `memory`.
 - `HYDRADB_AUTO_RECALL` turns recall before each prompt on or off. The default is `true`.

@@ -388,6 +388,22 @@ describe("capture", { concurrency: 8 }, () => {
     }, TURN_MODE)
   );
 
+  test("a session's memory holds its last 50 turns", () =>
+    withGateway("limit", async (gw) => {
+      await gw.turn("s", P("turn 1"), R("turn 1"));
+      await gw.wait();
+      const state = await gw.sb.state();
+      const [first] = state.sessions.s.turns;
+      for (let i = 2; i < 50; i += 1) state.sessions.s.turns.push({ ...first, user: P(`turn ${i}`), assistant: R(`turn ${i}`) });
+      await gw.sb.writeState(state);
+      for (const i of [50, 51]) await gw.turn("s", P(`turn ${i}`), R(`turn ${i}`));
+      assert.equal((await gw.wait()).status, "completed");
+      const [full, trimmed] = gw.sent().slice(-2).map((item) => item.text);
+      assert.ok(full.includes("turn_count: 50\n") && full.includes(R("turn 1")) && full.includes(R("turn 50")));
+      assert.ok(trimmed.includes("turn_count: 50\n") && !trimmed.includes(R("turn 1")) && trimmed.includes(R("turn 2")) && trimmed.includes(R("turn 51")));
+    })
+  );
+
   test("the reply of a failed run is not saved, in particular not the previous reply with the new prompt", () =>
     withGateway("failedrun", async (gw) => {
       await gw.turn("s", P("freeze"), R("freeze"));
