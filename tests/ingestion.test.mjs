@@ -40,7 +40,16 @@ async function withIngestion(label, body, settings = {}) {
   });
   const env = sb.env({ CLAUDE_PLUGIN_DATA: sb.dataDir });
   const engine = createEngineRunner();
-  const ingestion = createIngestion({ engine });
+  // A step of `plugin.mjs ingestion` starts when the promise that `hold.on(op)` returns resolves.
+  // `hold.saves` counts the turns whose first save has ended.
+  const hold = { on: () => undefined, saves: 0 };
+  const start = async (subcommand, input, options) => {
+    if (subcommand === "ingestion") await hold.on(JSON.parse(input).op);
+    const ended = await engine.start(subcommand, input, options);
+    if (subcommand === "stop") hold.saves += 1;
+    return ended;
+  };
+  const ingestion = createIngestion({ engine: { ...engine, start } });
   let runs = 0;
   const host = {
     async start(sessionId, prompt = PROMPT, runId = `run-${(runs += 1)}`) {
@@ -56,7 +65,7 @@ async function withIngestion(label, body, settings = {}) {
   const saved = () => sim.requests.filter((request) => request.family === "ingest").map((request) => request.form.memories).join("\n");
   const awaitCompletion = (timeoutMs = 5000) => ingestion.awaitCompletion({ timeoutMs, env });
   try {
-    await body({ sim, env, ingestion, host, saved, awaitCompletion });
+    await body({ sim, env, ingestion, host, saved, awaitCompletion, hold });
   } finally {
     // A run that still talks to the simulator ends when it is gone.
     await sim.close();
@@ -101,6 +110,92 @@ describe("ingestion", { concurrency: 6 }, () => {
     assert.equal(ingestion.paused, false);
   });
 
+  test("a run that starts again without an answer yet is the same turn; after an answer, or much later, it is a new one", () => {
+    const ingestion = createIngestion({ engine: { start: async () => ({ code: 0, stdout: "" }) } });
+    const start = () => ingestion.startTurn({ sessionId: "s", runId: "r", prompt: PROMPT });
+    const end = (reply) => ingestion.endTurn({ sessionId: "s", runId: "r", reply });
+    ingestion.pause();
+    assert.equal(start(), false);
+    end(null);
+    ingestion.resume();
+    assert.equal(start(), false, "a retry after a failed attempt took the new setting");
+    end({ role: "assistant", content: [{ type: "toolCall", name: "read" }] });
+    assert.equal(start(), false, "a retry after an attempt without text took the new setting");
+    end(null);
+    const { now } = Date;
+    try {
+      Date.now = () => now() + 11 * 60 * 1000;
+      assert.equal(start(), true, "a run id used again 11 minutes later was taken for a retry");
+    } finally {
+      Date.now = now;
+    }
+    end(REPLY);
+    ingestion.pause();
+    assert.equal(start(), false, "a run id used again after an answer kept the old setting");
+  });
+
+  test("a save the engine could not list before the deadline is pending, and the next call reports it", () =>
+    withIngestion("unlisted", async ({ host, hold, awaitCompletion }) => {
+      let release;
+      const held = new Promise((resolve) => (release = resolve));
+      let lists = 0;
+      hold.on = (op) => (op === "list" && ++lists > 1 ? held : undefined);
+      const end = await host.start("s");
+      const wait = awaitCompletion(1000);
+      end();
+      const { status, pending } = await wait;
+      release();
+      assert.deepEqual([status, pending], ["timeout", 1]);
+      const next = await awaitCompletion();
+      assert.deepEqual([next.status, next.completed], ["completed", 1]);
+    }));
+
+  test("a call that starts while an earlier result is being forgotten still reports what another call finds failed", () =>
+    withIngestion("parallel", async ({ sim, host, hold, awaitCompletion }) => {
+      let bad = { indexing_status: "processing" };
+      sim.setStatus((id) => (id.includes("bad") ? bad : {}));
+      await host.turn("good");
+      await host.turn("bad");
+      let release;
+      const held = new Promise((resolve) => (release = resolve));
+      hold.on = (op) => (op === "forget" ? held : undefined);
+      const second = awaitCompletion(20000);
+      const first = await awaitCompletion(4000);
+      assert.deepEqual([first.status, first.completed], ["timeout", 1]);
+      const third = awaitCompletion(20000);
+      bad = { indexing_status: "errored", error_code: "E1002", error_message: "the parser rejected it" };
+      const failed = ({ status, errors }) => [status, errors.map((error) => error.code)];
+      assert.deepEqual(failed(await second), ["failed", ["E1002"]]);
+      release();
+      assert.deepEqual(failed(await third), ["failed", ["E1002"]]);
+    }));
+
+  test("a call does not take over a result of an item that was saved again after it", () =>
+    withIngestion("outdated", async ({ sim, host, hold, awaitCompletion }) => {
+      const processing = { indexing_status: "processing" };
+      const state = { a: {}, b: processing };
+      sim.setStatus((id) => (id.includes("session:a:") ? state.a : state.b));
+      await host.turn("a");
+      await host.turn("b");
+      const first = awaitCompletion(20000);
+      // The first call has seen `a` finished, and polls only `b`.
+      const lastPoll = () => sim.requests.filter((request) => request.family === "status").at(-1)?.query.ids;
+      while (lastPoll() !== "claude-session:b:memory") await new Promise((resolve) => setTimeout(resolve, 20));
+      state.a = processing;
+      await host.turn("a", "Which team owns the billing service now?", "The platform team owns the billing service.");
+      while (hold.saves < 3) await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      let release;
+      const held = new Promise((resolve) => (release = resolve));
+      hold.on = (op) => (op === "list" ? held : undefined);
+      const second = awaitCompletion(4000);
+      state.b = {};
+      assert.deepEqual([(await first).status, (await first).completed], ["completed", 2]);
+      release();
+      const { status, pending } = await second;
+      assert.deepEqual([status, pending], ["timeout", 1]);
+    }));
+
   test("awaitCompletion() is completed when every item is finished, or there is none", () =>
     withIngestion("completed", async ({ sim, host, awaitCompletion }) => {
       const nothing = { status: "completed", message: "Ingestion successful", pending: 0, completed: 0, failed: 0, errors: [], waitedMs: 0 };
@@ -128,7 +223,7 @@ describe("ingestion", { concurrency: 6 }, () => {
     withIngestion("unsaved", async ({ sim, host, awaitCompletion }) => {
       sim.setResult("ingest", "500");
       await host.turn("s");
-      const result = await awaitCompletion(2500);
+      const result = await awaitCompletion(7000);
       assert.deepEqual([result.status, result.pending, result.failed], ["timeout", 1, 0]);
       assert.match(result.message, /A save has not worked yet: .*500/);
       sim.setResult("ingest", null);
