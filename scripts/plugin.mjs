@@ -811,6 +811,7 @@ async function listSources({ dataDir, configResult }) {
       id: entry.id,
       session: sessionIdOf(entry.id),
       since: Date.parse(entry.since ?? entry.acceptedAt),
+      changedAt: Date.parse(entry.updatedAt ?? entry.acceptedAt),
       ...(entry.error ? { result: "failed", seenAt: Date.now(), ...entry.error } : {})
     }))
   };

@@ -41,10 +41,13 @@ async function withIngestion(label, body, settings = {}) {
   const env = sb.env({ CLAUDE_PLUGIN_DATA: sb.dataDir });
   const engine = createEngineRunner();
   // A step of `plugin.mjs ingestion` starts when the promise that `hold.on(op)` returns resolves.
-  const hold = { on: () => undefined };
+  // `hold.saves` counts the turns whose first save has ended.
+  const hold = { on: () => undefined, saves: 0 };
   const start = async (subcommand, input, options) => {
     if (subcommand === "ingestion") await hold.on(JSON.parse(input).op);
-    return engine.start(subcommand, input, options);
+    const ended = await engine.start(subcommand, input, options);
+    if (subcommand === "stop") hold.saves += 1;
+    return ended;
   };
   const ingestion = createIngestion({ engine: { ...engine, start } });
   let runs = 0;
@@ -165,6 +168,32 @@ describe("ingestion", { concurrency: 6 }, () => {
       assert.deepEqual(failed(await second), ["failed", ["E1002"]]);
       release();
       assert.deepEqual(failed(await third), ["failed", ["E1002"]]);
+    }));
+
+  test("a call does not take over a result of an item that was saved again after it", () =>
+    withIngestion("outdated", async ({ sim, host, hold, awaitCompletion }) => {
+      const processing = { indexing_status: "processing" };
+      const state = { a: {}, b: processing };
+      sim.setStatus((id) => (id.includes("session:a:") ? state.a : state.b));
+      await host.turn("a");
+      await host.turn("b");
+      const first = awaitCompletion(20000);
+      // The first call has seen `a` finished, and polls only `b`.
+      const lastPoll = () => sim.requests.filter((request) => request.family === "status").at(-1)?.query.ids;
+      while (lastPoll() !== "claude-session:b:memory") await new Promise((resolve) => setTimeout(resolve, 20));
+      state.a = processing;
+      await host.turn("a", "Which team owns the billing service now?", "The platform team owns the billing service.");
+      while (hold.saves < 3) await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      let release;
+      const held = new Promise((resolve) => (release = resolve));
+      hold.on = (op) => (op === "list" ? held : undefined);
+      const second = awaitCompletion(4000);
+      state.b = {};
+      assert.deepEqual([(await first).status, (await first).completed], ["completed", 2]);
+      release();
+      const { status, pending } = await second;
+      assert.deepEqual([status, pending], ["timeout", 1]);
     }));
 
   test("awaitCompletion() is completed when every item is finished, or there is none", () =>

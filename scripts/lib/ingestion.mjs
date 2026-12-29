@@ -148,7 +148,7 @@ export function createIngestion({ engine }) {
 
   /**
    * Wait until HydraDB has finished every item of the call, sending first what it did not accept
-   * yet, until `isOver()`. An item is { id, session, since }, and once it is finished also
+   * yet, until `isOver()`. An item is { id, session, since, changedAt }, and once it is finished also
    * { result, seenAt, code, message }. More items can come while `call.adding` is not 0.
    */
   async function finishItems(call) {
@@ -249,7 +249,10 @@ export function createIngestion({ engine }) {
       addItems((listed ?? atStart).filter((item) => item.session === session));
       call.adding -= 1;
     };
-    addItems(atStart.filter((item) => !busy.has(item.session) && item.since <= started && !items.has(item.id)));
+    // Another call can have passed on a result meanwhile. It is out of date when the item was saved
+    // again after it.
+    const hasResult = (item) => items.get(item.id)?.seenAt >= item.changedAt;
+    addItems(atStart.filter((item) => !busy.has(item.session) && item.since <= started && !hasResult(item)));
     call.adding = busy.size;
     await Promise.all([finishItems(call), ...[...busy].map(([session, work]) => addWhenEnded(session, work))]);
   }
