@@ -48,9 +48,10 @@ export function sessionIdOfPart(id) {
   return /^claude-session:(.*):memory(?::\d+)?$/.exec(id)?.[1] ?? null;
 }
 
-/** The last turn in the text of a part, from its heading on. */
+/** The last turn in the text of a part, from its heading on. A reply can quote the heading of another turn. */
 export function lastTurnOf(text) {
-  return text.slice(text.lastIndexOf("\n## Turn ") + 1);
+  const [, number] = /^(?:turn_count: |turns: \d+-)(\d+)$/m.exec(text);
+  return text.slice(text.lastIndexOf(`\n## Turn ${number}\n`) + 1);
 }
 
 /**

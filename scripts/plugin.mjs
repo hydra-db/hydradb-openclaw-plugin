@@ -849,10 +849,18 @@ function judgeStatus(entry, status, seenAt) {
 }
 
 const SEARCHES_AT_ONCE = 8;
-// How much of a turn to search for, and how much of its start one chunk must have: a long turn is
-// split over chunks.
+// How much of a turn to search for, and how much of its start tells that a chunk has it.
 const SEARCH_CHARS = 500;
 const MATCH_CHARS = 100;
+
+/** Whether `chunk` has the start of `turn`. HydraDB splits a text at its headings, so a chunk can end right after `## Turn 7`. */
+function hasStartOf(turn, chunk) {
+  if (chunk.includes(turn.slice(0, MATCH_CHARS))) return true;
+  // HydraDB adds this line to the text of every chunk.
+  const text = chunk.split("\n\nExtra context:")[0].trimEnd();
+  const at = text.lastIndexOf(turn.split("\n", 1)[0]);
+  return at >= 0 && turn.startsWith(text.slice(at));
+}
 
 /**
  * Which of `verdicts` HydraDB has with their newest text: those whose last turn a search finds.
@@ -873,7 +881,7 @@ async function checkNewest({ dataDir, configResult }, verdicts, entries, { deadl
       try {
         // Sessions with the same last turn can take the first places.
         const chunks = await client.findInMemory(id, turn.slice(0, SEARCH_CHARS), { maxResults: missedAt ? 50 : 10, timeoutMs });
-        if (chunks.some((text) => text.includes(turn.slice(0, MATCH_CHARS)))) found.push(verdict);
+        if (chunks.some((chunk) => hasStartOf(turn, chunk))) found.push(verdict);
         else missing.push(entries.get(id));
       } catch (error) {
         // When HydraDB refuses the search itself, the status is all there is to go by.
@@ -952,7 +960,8 @@ async function sendSource({ client, configResult, state }, sessionId, { id, rese
     return;
   }
   const part = sessionParts(sessionId, session, configResult.workspaceName).find((candidate) => candidate.id === id);
-  if (part && !part.isSaved) {
+  // What the session holds is never older than `newest`.
+  if (part && (!part.isSaved || resend)) {
     await sendPart({ client, configResult }, session, part);
     return;
   }

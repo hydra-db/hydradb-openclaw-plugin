@@ -63,6 +63,16 @@ function derivedError(family, result) {
   return template;
 }
 
+/** Split a text as HydraDB does: before its Markdown headings, into chunks of at most 1000 characters. */
+function chunksOf(text) {
+  const chunks = [""];
+  for (const section of text.split(/(?=\n#)/).flatMap((part) => part.match(/[^]{1,1000}/g) ?? [])) {
+    if (chunks.at(-1).length + section.length > 1000) chunks.push("");
+    chunks[chunks.length - 1] += section;
+  }
+  return chunks;
+}
+
 /**
  * The memories a simulator holds. With `processingMs`, a save is in processing for that long, and
  * search finds the text before it meanwhile. With `isDropping`, it has the bug of ENG-5738: a save
@@ -82,10 +92,10 @@ function createMemories() {
       for (const save of saved.values()) save.doneAt = Date.now();
     },
     textOf: (id) => (memories.isProcessing(id) ? saved.get(id).before : saved.get(id)?.text) ?? "",
-    /** The chunks of every memory that holds the query, of 1000 characters each. */
+    /** The chunks of every memory that holds the query. */
     search: (query) =>
       [...saved.keys()].filter((id) => memories.textOf(id).includes(query)).flatMap((id) =>
-        (memories.textOf(id).match(/[^]{1,1000}/g) ?? []).map((text, index) => ({ chunk_uuid: `${id}_chunk_${index}`, id, chunk_content: `${text}\n\nExtra context: none.` }))
+        chunksOf(memories.textOf(id)).map((text, index) => ({ chunk_uuid: `${id}_chunk_${index}`, id, chunk_content: `${text}\n\nExtra context: none.` }))
       ),
     clear() {
       saved.clear();

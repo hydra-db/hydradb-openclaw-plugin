@@ -743,6 +743,48 @@ describe("a save that HydraDB dropped", { concurrency: 8 }, () => {
     })
   );
 
+  test("nothing is sent again when a chunk ends right after the heading of the last turn", () =>
+    withGateway("chunkend", async (gw) => {
+      const sessions = Array.from({ length: 8 }, (_, i) => `s${i}`);
+      for (const [i, session] of sessions.entries()) {
+        await gw.turn(session, P("freeze"), "x".repeat(550 + 50 * i));
+        await gw.turn(session, P("ledger"), R("ledger"));
+      }
+      await until(async () => gw.sent().length === 16 && (await gw.ledger()).every((entry) => !entry.unsent), "all are saved");
+      const toHeading = (session) => gw.sim.textOf(`claude-session:${session}:memory`).split("## Turn 2")[0].length + "## Turn 2\n".length;
+      assert.ok(sessions.some((session) => toHeading(session) <= 1000 && toHeading(session) > 1000 - "\n### User\n".length - P("ledger").length), "no chunk ends there");
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 8, 0]);
+      assert.equal(gw.sent().length, 16);
+    })
+  );
+
+  test("a last reply that quotes an earlier turn with its heading does not pass for the last turn", () =>
+    withGateway("quotedturn", async (gw) => {
+      gw.sim.setProcessing(Infinity, { isDropping: true });
+      await gw.turn("s", P("freeze"), R("freeze"));
+      await gw.turn("s", P("transcript"), `Here it is:\n\n## Turn 1\n\n### User\n${P("freeze")}\n\n### Assistant\n${R("freeze")}`);
+      await until(async () => gw.sent().length === 2 && (await gw.ledger()).every((entry) => !entry.unsent), "both are saved");
+      gw.sim.setProcessing(300, { isDropping: true });
+      gw.sim.finishProcessing();
+      assert.ok(!finds(gw, PART_1, P("transcript")));
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.ok(finds(gw, PART_1, P("transcript")), "the last turn is not in search");
+    })
+  );
+
+  test("the extra save has the turns that came after the text kept for it", () =>
+    withGateway("keptold", async (gw) => {
+      await talk(gw, "freeze", "ledger", "rota");
+      const [entry] = await gw.ledger();
+      const { title, text } = gw.sent()[1];
+      // What is left when the ledger could not be written while the third turn was saved.
+      await fs.writeFile(path.join(gw.sb.dataDir, "pending-ingest.json"), JSON.stringify([{ ...entry, unsent: true, resend: true, newest: { title, text } }]));
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.equal(gw.sent().length, 4);
+      assert.ok(finds(gw, PART_1, R("rota")), "an older text replaced the newer one");
+    })
+  );
+
   test("a memory that was saved once, or saved again after a call reported it, is not looked for", () =>
     withGateway("savedonce", async (gw) => {
       for (const topic of ["freeze", "ledger"]) {
