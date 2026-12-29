@@ -600,7 +600,7 @@ describe("adapter handlers", { skip: HOST.adapter ? false : "this host loads no 
   );
 });
 
-// ---- gateway methods: memory.setCapture and memory.awaitIngestion ----------------------
+// ---- gateway methods. gateway.test.mjs calls hydradb.ingestion.*, most tests here call memory.* --
 
 describe("gateway methods", { skip: HOST.adapter?.kind === "openclaw" ? false : "only the OpenClaw shim has gateway methods", concurrency: 8 }, () => {
   const FAST = { HYDRADB_AWAIT_POLL_MS: "50", HYDRADB_AWAIT_TURN_GRACE_MS: "600" };
@@ -623,10 +623,11 @@ describe("gateway methods", { skip: HOST.adapter?.kind === "openclaw" ? false : 
     return run;
   }
 
-  test("capture is on by default, and both methods are registered for operator.write", async () =>
+  test("capture is on by default, and every method is registered for operator.write", async () =>
     isolated("gw-default", FAST, async ({ sim, sb }) => {
       const run = await gatewayRun(sb, [...turn("g1", P1, R1), awaitIngestion()]);
-      assert.deepEqual(run.output.methods, { "memory.setCapture": { scope: "operator.write" }, "memory.awaitIngestion": { scope: "operator.write" } });
+      const names = ["hydradb.ingestion.pause", "hydradb.ingestion.resume", "hydradb.ingestion.awaitCompletion", "memory.setCapture", "memory.awaitIngestion"];
+      assert.deepEqual(run.output.methods, Object.fromEntries(names.map((name) => [name, { scope: "operator.write" }])));
       assert.deepEqual(run.output.steps[1].spawned, ["stop"]);
       assert.equal(sim.count("ingest"), 1, "a turn took more than one save");
       assert.ok(sent(sim).includes(R1), "the turn was not saved");
@@ -659,6 +660,24 @@ describe("gateway methods", { skip: HOST.adapter?.kind === "openclaw" ? false : 
       assert.match(run.output.steps[2].result.context, /hydradb-context/, "recall stopped with capture");
       assert.equal(sim.count("ingest"), 0, "something was saved with capture off");
       assert.equal((await sb.state()).sessions.g2.pendingPrompt, "", "the prompt was kept for a later capture");
+    })
+  );
+
+  test("hydradb.ingestion.pause and .resume decide what is saved, and awaitCompletion waits for it", async () =>
+    isolated("gw-own-names", FAST, async ({ sim, sb }) => {
+      const question = "Question asked while saving was paused, about the ledger.";
+      const run = await gatewayRun(sb, [
+        gateway("hydradb.ingestion.pause"),
+        ...turn("g8", question, "Answer given while saving was paused."),
+        gateway("hydradb.ingestion.resume"),
+        ...turn("g8", P1, R1),
+        gateway("hydradb.ingestion.awaitCompletion", { timeoutMs: 5000 })
+      ]);
+      const [paused, resumed, waited] = replies(run).map((reply) => reply.payload);
+      assert.deepEqual([paused, resumed], [{ ok: true, paused: true }, { ok: true, paused: false }]);
+      assert.deepEqual([waited.ok, waited.status, waited.completed], [true, "completed", 1]);
+      assert.ok(sent(sim).includes(R1), "the turn after resume was not saved");
+      assert.ok(!sent(sim).includes(question), "the question asked while saving was paused was saved");
     })
   );
 

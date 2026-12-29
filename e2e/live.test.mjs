@@ -637,7 +637,7 @@ if (HOST.adapter) {
 }
 
 // The evaluation-harness flow: ingest a conversation, stop saving, wait until HydraDB has
-// finished it, then ask. memory.awaitIngestion starts the engine's ingestion steps.
+// finished it, then ask. hydradb.ingestion.awaitCompletion starts the engine's ingestion steps.
 if (HOST.adapter?.kind === "openclaw") {
   scenario("gateway.await_ingestion", { covers: ["cmd:ingestion", "hook:gateway_stop"] }, async () => {
     const sb = await createSandbox("gateway", { HYDRADB_API_KEY: API_KEY, HYDRADB_DATABASE: seed.database, HYDRADB_COLLECTION: "", HYDRADB_BASE_URL: BASE_URL });
@@ -650,16 +650,17 @@ if (HOST.adapter?.kind === "openclaw") {
     const gateway = (method, params) => ({ fire: "gateway", data: { method, params } });
     const fire = (name, text, said) => ({ fire: name, data: { sessionId, prompt: text, reply: said } });
     const run = await runAdapter(sb, [
-      gateway("memory.setCapture", { enabled: false }),
+      gateway("hydradb.ingestion.pause", {}),
       fire("before_prompt_build", question),
-      gateway("memory.setCapture", { enabled: true }),
+      gateway("hydradb.ingestion.resume", {}),
       fire("agent_end", question, answer),
       fire("before_prompt_build", prompt),
-      gateway("memory.setCapture", { enabled: false }),
+      gateway("hydradb.ingestion.pause", {}),
       fire("agent_end", prompt, reply),
-      gateway("memory.awaitIngestion", { timeoutMs: INDEX_BUDGET_MS }),
-      gateway("memory.awaitIngestion", {}),
+      gateway("hydradb.ingestion.awaitCompletion", { timeoutMs: INDEX_BUDGET_MS }),
+      gateway("hydradb.ingestion.awaitCompletion", {}),
       { fire: "gateway_stop", data: {} },
+      // Only this reply says whether saving was on before the call.
       gateway("memory.setCapture", { enabled: true })
     ], { timeoutMs: INDEX_BUDGET_MS + 60000 });
     assertNoKey(run);
@@ -673,7 +674,7 @@ if (HOST.adapter?.kind === "openclaw") {
 
     const id = `claude-session:${sessionId}:memory`;
     const statuses = await api.sourceStatuses(seed.database, [id]);
-    assert.equal(statuses[id]?.indexing_status, "completed", `${id} is ${statuses[id]?.indexing_status} after awaitIngestion answered completed`);
+    assert.equal(statuses[id]?.indexing_status, "completed", `${id} is ${statuses[id]?.indexing_status} after awaitCompletion answered completed`);
     const content = (await api.inspect(seed.database, id)).body?.data?.content || "";
     assert.ok(content.includes(reply), "the turn before capture went off is not stored");
     assert.ok(!content.includes(question) && !content.includes(answer), "the turn asked with capture off is stored");

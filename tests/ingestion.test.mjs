@@ -322,8 +322,23 @@ describe("gateway wrappers", async () => {
     return { reply, calls: [...calls] };
   }
 
-  test("only the two methods are registered", () => {
-    assert.deepEqual(Object.keys(methods).sort(), ["memory.awaitIngestion", "memory.setCapture"]);
+  const OWN = ["hydradb.ingestion.awaitCompletion", "hydradb.ingestion.pause", "hydradb.ingestion.resume"];
+
+  test("only our three methods and the two they replace are registered", () => {
+    assert.deepEqual(Object.keys(methods).sort(), [...OWN, "memory.awaitIngestion", "memory.setCapture"]);
+  });
+
+  test("hydradb.ingestion.pause and .resume call their function, with any params, and reply whether saving is paused", async () => {
+    for (const params of [undefined, {}, { unknown: 1 }]) {
+      assert.deepEqual(await call("hydradb.ingestion.pause", params), {
+        reply: { ok: true, payload: { ok: true, paused: true }, error: undefined },
+        calls: [["pause"]]
+      });
+      assert.deepEqual(await call("hydradb.ingestion.resume", params), {
+        reply: { ok: true, payload: { ok: true, paused: false }, error: undefined },
+        calls: [["resume"]]
+      });
+    }
   });
 
   test("memory.setCapture calls pause() or resume() and replies with the new and the old value", async () => {
@@ -337,35 +352,38 @@ describe("gateway wrappers", async () => {
     });
   });
 
-  test("memory.awaitIngestion passes timeoutMs and the engine environment to awaitCompletion()", async () => {
-    result = { status: "completed", message: "Ingestion successful", pending: 0, completed: 0, failed: 0, errors: [], waitedMs: 1 };
-    const given = (await call("memory.awaitIngestion", { timeoutMs: 1234, unknown: 1 })).calls;
-    assert.equal(given.length, 1);
-    assert.equal(given[0][0], "awaitCompletion");
-    assert.equal(given[0][1].timeoutMs, 1234);
-    assert.equal(given[0][1].env.HYDRADB_DATABASE, process.env.HYDRADB_DATABASE || "from-plugin-config");
-    assert.equal((await call("memory.awaitIngestion", undefined)).calls[0][1].timeoutMs, undefined, "the default is not left to awaitCompletion()");
-  });
+  for (const name of ["hydradb.ingestion.awaitCompletion", "memory.awaitIngestion"]) {
+    test(`${name} passes timeoutMs and the engine environment to awaitCompletion()`, async () => {
+      result = { status: "completed", message: "Ingestion successful", pending: 0, completed: 0, failed: 0, errors: [], waitedMs: 1 };
+      const given = (await call(name, { timeoutMs: 1234, unknown: 1 })).calls;
+      assert.equal(given.length, 1);
+      assert.equal(given[0][0], "awaitCompletion");
+      assert.equal(given[0][1].timeoutMs, 1234);
+      assert.equal(given[0][1].env.HYDRADB_DATABASE, process.env.HYDRADB_DATABASE || "from-plugin-config");
+      assert.equal((await call(name, undefined)).calls[0][1].timeoutMs, undefined, "the default is not left to awaitCompletion()");
+    });
 
-  test("memory.awaitIngestion maps each result of awaitCompletion() to its reply", async () => {
-    const counts = { pending: 2, completed: 3, failed: 1, errors: [{ id: "x", code: "E", message: "m" }], waitedMs: 7 };
-    const payload = async (status) => {
-      result = { status, message: "Text.", ...counts };
-      const { reply } = await call("memory.awaitIngestion", {});
-      assert.equal(reply.ok, true, `${status} was an RPC error`);
-      return reply.payload;
-    };
-    assert.deepEqual(await payload("completed"), { ok: true, status: "completed", message: "Text.", ...counts });
-    assert.deepEqual(await payload("failed"), { ok: false, status: "failed", message: "Text.", ...counts });
-    assert.deepEqual(await payload("timeout"), { ok: false, status: "timeout", message: "Text. Call memory.awaitIngestion again to keep waiting.", ...counts });
-    result = { status: "unavailable", message: "no key" };
-    assert.deepEqual((await call("memory.awaitIngestion", {})).reply, { ok: false, payload: undefined, error: { code: "UNAVAILABLE", message: "no key" } });
-  });
+    test(`${name} maps each result of awaitCompletion() to its reply`, async () => {
+      const counts = { pending: 2, completed: 3, failed: 1, errors: [{ id: "x", code: "E", message: "m" }], waitedMs: 7 };
+      const payload = async (status) => {
+        result = { status, message: "Text.", ...counts };
+        const { reply } = await call(name, {});
+        assert.equal(reply.ok, true, `${status} was an RPC error`);
+        return reply.payload;
+      };
+      assert.deepEqual(await payload("completed"), { ok: true, status: "completed", message: "Text.", ...counts });
+      assert.deepEqual(await payload("failed"), { ok: false, status: "failed", message: "Text.", ...counts });
+      assert.deepEqual(await payload("timeout"), { ok: false, status: "timeout", message: `Text. Call ${name} again to keep waiting.`, ...counts });
+      result = { status: "unavailable", message: "no key" };
+      assert.deepEqual((await call(name, {})).reply, { ok: false, payload: undefined, error: { code: "UNAVAILABLE", message: "no key" } });
+    });
+  }
 
   test("bad params are INVALID_REQUEST and call none of our functions", async () => {
-    for (const [method, params] of [["memory.setCapture", {}], ["memory.setCapture", { enabled: 1 }], ["memory.awaitIngestion", { timeoutMs: 0 }], ["memory.awaitIngestion", []]]) {
+    for (const [method, params] of [["memory.setCapture", {}], ["memory.setCapture", { enabled: 1 }], ["memory.awaitIngestion", { timeoutMs: 0 }], ["memory.awaitIngestion", []], ["hydradb.ingestion.awaitCompletion", { timeoutMs: 0 }]]) {
       const { reply, calls: made } = await call(method, params);
       assert.deepEqual([reply.ok, reply.error.code, made], [false, "INVALID_REQUEST", []], `${method} ${JSON.stringify(params)}`);
+      assert.ok(reply.error.message.startsWith(`${method} expects`), reply.error.message);
     }
   });
 });

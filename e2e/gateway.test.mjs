@@ -1,5 +1,5 @@
-// What memory.setCapture and memory.awaitIngestion promise, tested through the shipped index.js in
-// this process: its hooks are fired as a gateway fires them, over the real engine and the API
+// What the gateway methods hydradb.ingestion.* promise, tested through the shipped index.js in this
+// process: its hooks are fired as a gateway fires them, over the real engine and the API
 // simulator. Each test has its own plugin instance, sandbox and simulator, so they run at once.
 //
 //   node --test e2e/gateway.test.mjs
@@ -98,9 +98,9 @@ async function withGateway(label, body, { settings = {}, slowMs = 3000 } = {}) {
       await inEnv(() => methods[method]({ params, client, respond: (ok, payload, error) => (answer = { ok, payload, error }) }));
       return { ...answer, ms: Date.now() - started };
     },
-    /** The reply of memory.awaitIngestion, and `ms`, how long the call took. */
+    /** The reply of hydradb.ingestion.awaitCompletion, and `ms`, how long the call took. */
     async wait(timeoutMs = 10000, client) {
-      const { ok, payload, error, ms } = await gw.call("memory.awaitIngestion", { timeoutMs }, client);
+      const { ok, payload, error, ms } = await gw.call("hydradb.ingestion.awaitCompletion", { timeoutMs }, client);
       return ok ? { ...payload, ms } : { error, ms };
     },
     sent: () => sim.requests.filter((request) => request.family === "ingest").flatMap((request) => JSON.parse(request.form.memories || "[]")),
@@ -121,7 +121,7 @@ const R = (topic) => `We decided the ${topic} on Tuesday afternoon, with Dana on
 const counts = ({ status, pending, completed, failed }) => [status, pending, completed, failed];
 const TURN_MODE = { settings: { HYDRADB_CAPTURE_MODE: "turn" } };
 
-describe("memory.awaitIngestion", { concurrency: 8 }, () => {
+describe("hydradb.ingestion.awaitCompletion", { concurrency: 8 }, () => {
   test("a save that is still being sent at the deadline is pending, and the reply comes within 2 s of it", () =>
     withGateway("sending", async (gw) => {
       gw.sim.setResult("ingest", "timeout", 1);
@@ -265,7 +265,7 @@ describe("memory.awaitIngestion", { concurrency: 8 }, () => {
       gw.sim.setStatus(() => ({ indexing_status: "processing" }));
       await gw.turn("s", P("freeze"), R("freeze"));
       await until(async () => (await gw.ledger())[0]?.acceptedAt, "the turn was accepted");
-      const code = `const p = await import(${JSON.stringify(PLUGIN)}); const m = {}; p.default({ config: {}, on() {}, registerGatewayMethod: (n, f) => (m[n] = f) }); m["memory.awaitIngestion"]({ params: { timeoutMs: 20000 }, respond() {} });`;
+      const code = `const p = await import(${JSON.stringify(PLUGIN)}); const m = {}; p.default({ config: {}, on() {}, registerGatewayMethod: (n, f) => (m[n] = f) }); m["hydradb.ingestion.awaitCompletion"]({ params: { timeoutMs: 20000 }, respond() {} });`;
       const other = spawn(process.execPath, ["--input-type=module", "-e", code], { env: gw.env, cwd: gw.sb.workspace, stdio: "ignore" });
       await until(() => gw.sim.count("status") >= 3, "the other gateway polls");
       other.kill("SIGKILL");
@@ -376,9 +376,9 @@ describe("capture", { concurrency: 8 }, () => {
   test("overlapping turns of one session each follow the setting at their own prompt and keep their own prompt", () =>
     withGateway("overlap", async (gw) => {
       await gw.prompt("s", P("one"), "r1");
-      await gw.call("memory.setCapture", { enabled: false });
+      await gw.call("hydradb.ingestion.pause", {});
       await gw.prompt("s", P("two"), "r2");
-      await gw.call("memory.setCapture", { enabled: true });
+      await gw.call("hydradb.ingestion.resume", {});
       await gw.prompt("s", P("three"), "r3");
       await gw.end("s", R("three"), "r3");
       await gw.end("s", R("two"), "r2");
@@ -403,10 +403,10 @@ describe("capture", { concurrency: 8 }, () => {
 
   test("a question asked with capture off is not saved when the host retries it after capture is on", () =>
     withGateway("retryoff", async (gw) => {
-      await gw.call("memory.setCapture", { enabled: false });
+      await gw.call("hydradb.ingestion.pause", {});
       await gw.prompt("s", P("ledger"), "r");
       await gw.end("s", "", "r", { success: false, error: "overloaded" });
-      await gw.call("memory.setCapture", { enabled: true });
+      await gw.call("hydradb.ingestion.resume", {});
       await gw.prompt("s", P("ledger"), "r");
       await gw.end("s", R("ledger"), "r");
       assert.deepEqual(counts(await gw.wait()), ["completed", 0, 0, 0]);
@@ -420,7 +420,7 @@ describe("capture", { concurrency: 8 }, () => {
       await gw.prompt("s", P("ledger"), "r");
       await gw.end("s", "", "r", { success: false, error: "Context overflow" });
       const wait = gw.wait();
-      await gw.call("memory.setCapture", { enabled: false });
+      await gw.call("hydradb.ingestion.pause", {});
       await gw.prompt("s", instruction, "r");
       await gw.end("s", R("ledger"), "r");
       assert.deepEqual(counts(await wait), ["completed", 0, 1, 0]);
@@ -474,7 +474,7 @@ describe("capture", { concurrency: 8 }, () => {
 
   test("a gateway that restarts in the same process captures again; loading the plugin again does not change the setting", () =>
     withGateway("restart", async (gw) => {
-      await gw.call("memory.setCapture", { enabled: false });
+      await gw.call("hydradb.ingestion.pause", {});
       gw.load();
       await gw.hooks.gateway_stop?.({ reason: "plugin replacement" }, {});
       await gw.turn("s", P("freeze"), R("freeze"));
