@@ -26,6 +26,7 @@ export const FAMILIES = {
 export const RESULTS = {
   "400": { status: 400, recorded: true },
   "401": { status: 401, recorded: true },
+  "402": { status: 402, code: "PLAN_LIMITED", message: "credit limit reached" },
   "403": { status: 403, code: "FORBIDDEN", message: "insufficient role for this action" },
   "404": { status: 404, recorded: true },
   "429": { status: 429, code: "RATE_LIMITED", message: "rate limit exceeded", headers: { "retry-after": "1" } },

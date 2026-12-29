@@ -577,6 +577,20 @@ describe("a session longer than 50 turns", { concurrency: 8 }, () => {
     })
   );
 
+  test("a full memory is kept while the account has no credit, and is saved once it has", () =>
+    withGateway("part1credit", async (gw) => {
+      await writeOldSession(gw, 49);
+      gw.sim.setResult("ingest", "402");
+      for (const number of [50, 51]) await say(gw, number);
+      const refused = await gw.wait();
+      assert.equal(refused.error?.code, "UNAVAILABLE", JSON.stringify(refused));
+      gw.sim.setResult("ingest", null);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 2, 0]);
+      holds(last(gw, PART_1), 1, 50);
+      holds(last(gw, PART_2), 49, 51);
+    })
+  );
+
   test("the next turn saves a full memory that failed, also without memory.awaitIngestion", () =>
     withGateway("part1next", async (gw) => {
       await writeOldSession(gw, 49);

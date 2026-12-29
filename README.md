@@ -322,7 +322,8 @@ to learn the result:
 A call returns an error with code `UNAVAILABLE` when HydraDB cannot be used:
 
 - The plugin has no API key or database.
-- HydraDB answers a save or a status check with 401 or 403.
+- HydraDB answers a save or a status check with 401, 402, or 403. After 402, which means that the
+  account has no credit left, the plugin keeps the unsaved turns and sends them again later.
 - HydraDB answers a status check with another 4xx, for example because the database does not exist.
 - The plugin's own process stopped without an answer.
 

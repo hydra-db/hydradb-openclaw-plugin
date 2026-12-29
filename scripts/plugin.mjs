@@ -767,9 +767,10 @@ async function handlePostToolUse() {
 // the time and decides what comes next. { unavailable } means HydraDB cannot be used at all.
 
 const isRetryableError = (error) => error.status == null || error.status === 429 || error.status >= 500;
-const isRefusedKey = (error) => error.status === 401 || error.status === 403;
+/** HydraDB refuses the whole account: a wrong key, or no credit left (402). The same save can work later. */
+const isRefusedAccount = (error) => [401, 402, 403].includes(error.status);
 /** HydraDB will not accept this source, however often it is sent. */
-const isRejection = (error) => !isRetryableError(error) && !isRefusedKey(error);
+const isRejection = (error) => !isRetryableError(error) && !isRefusedAccount(error);
 
 /** The session a source id belongs to; null for a synced file or a note. */
 function sessionIdOf(sourceId) {
@@ -922,7 +923,7 @@ async function saveSources({ client, dataDir, configResult }, { session_id: sess
       await sendSource({ client, configResult, state }, sessionId, id);
     } catch (error) {
       const message = redactSecrets(error.message);
-      if (isRefusedKey(error)) {
+      if (isRefusedAccount(error)) {
         unavailable = message;
         break;
       }
@@ -964,7 +965,7 @@ async function handleIngestion() {
     emitJson(await INGESTION_STEPS[input.op](runtime, input));
   } catch (error) {
     const message = redactSecrets(error.message);
-    emitJson(isRefusedKey(error) ? { unavailable: message } : { failure: { message, final: !isRetryableError(error) } });
+    emitJson(isRefusedAccount(error) ? { unavailable: message } : { failure: { message, final: !isRetryableError(error) } });
   }
 }
 
