@@ -459,6 +459,68 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
     })
   );
 
+  // Six results of about 3,000 characters each, as HydraDB renders them.
+  const longResults = Array.from({ length: 6 }, (_, i) => ({
+    id: `memory-${i + 1}`,
+    text: Array.from({ length: 60 }, (_, step) => `Step ${step + 1} of cutover ${i + 1} was verified by the team.`).join(" ")
+  }));
+  const longPrompt = [
+    "# Instructions\n\nThis is the response markdown for the query: ledger cutover\n\n## Results\n",
+    longResults.map(({ id, text }, i) => `### ${i + 1}. Session\n- **Relevance:** 0.71 · **Type:** memory\n- **Id:** ${id}\n\n**Original content:**\n${text}\n`).join("\n---\n\n"),
+    "\n## Related facts\n\n- **team** —verified→ **cutover 6** (relevance 0.02)"
+  ].join("\n");
+  const recordedMemory = FIXTURES.families.query.ok_memory.body.data.chunks[0];
+  const longChunks = longResults.map(({ id, text }) => ({ ...recordedMemory, id, chunk_uuid: `${id}_chunk`, chunk_content: text }));
+  const injected = async (sb, prompt) => {
+    const hook = await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "p1", prompt));
+    assertHookContract("user-prompt-submit", hook);
+    return hook.stdout.trim() ? hookContext(parseStdoutJson(hook.stdout)) : "";
+  };
+
+  test("recall injects HydraDB's llm_prompt whole", async () =>
+    isolated("prompt", {}, async ({ sim, sb }) => {
+      sim.setQueryChunks("memory", longChunks, longPrompt);
+      const context = await injected(sb, "How was the ledger cutover verified?");
+      assert.ok(longPrompt.length > 14000);
+      assert.ok(context.includes(`\n=== MEMORY CONTEXT ===\n${longPrompt}\n</hydradb-context>`), "the block does not carry llm_prompt whole");
+      assert.ok(!context.includes("[truncated"));
+    })
+  );
+
+  test("maxContextChars cuts llm_prompt when the user sets it", async () =>
+    isolated("prompt-cap", { HYDRADB_MAX_CONTEXT_CHARS: "5000" }, async ({ sim, sb }) => {
+      sim.setQueryChunks("memory", longChunks, longPrompt);
+      const context = await injected(sb, "How was the ledger cutover verified?");
+      assert.ok(context.length <= 5000, `block is ${context.length} characters`);
+      // Result 2 is cut and results 3 to 6 never start.
+      assert.match(context, /\n### 2\. [\s\S]* \[truncated: \d+ more characters, 4 more results not shown; query HydraDB for the rest\]\n<\/hydradb-context>$/);
+    })
+  );
+
+  test("maxContextChars below its minimum still limits the text", async () =>
+    isolated("prompt-cap-invalid", { HYDRADB_MAX_CONTEXT_CHARS: "300" }, async ({ sim, sb }) => {
+      sim.setQueryChunks("memory", longChunks, longPrompt);
+      const context = await injected(sb, "How was the ledger cutover verified?");
+      assert.ok(context.length > 5000 && context.length <= 7000, `block is ${context.length} characters`);
+    })
+  );
+
+  test("recall with no results injects nothing", async () =>
+    isolated("prompt-empty", {}, async ({ sim, sb }) => {
+      sim.setResult("query", "empty_list");
+      assert.equal(await injected(sb, "How was the ledger cutover verified?"), "");
+    })
+  );
+
+  test("recall shows a synced file's text, not the JSON HydraDB stores it in", async () =>
+    isolated("prompt-both", { HYDRADB_SEARCH_MODE: "both" }, async ({ sb }) => {
+      const context = await injected(sb, "When does the release train leave?");
+      assert.match(context, /=== MEMORY CONTEXT ===\n# Instructions\n[\s\S]*\n=== KNOWLEDGE CONTEXT ===\n# Instructions\n/);
+      assert.ok(context.includes("**Original content:**\n# Fixture\nThe release train leaves on Thursdays.\n"));
+      assert.ok(!context.includes("acl_snapshot_signature"));
+    })
+  );
+
   test("Stop with stop_hook_active sends nothing", async () =>
     isolated("guard", { HYDRADB_CAPTURE_MODE: "both" }, async ({ sim, sb, reset }) => {
       await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "g1", "What is the rollback plan for this release?"), { env: { HYDRADB_AUTO_RECALL: "false" } });

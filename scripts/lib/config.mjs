@@ -51,7 +51,8 @@ export const DEFAULTS = {
   ingestionMode: "memory",
   recallMode: "fast",
   graphContext: true,
-  maxContextChars: 7000,
+  // No limit on the injected context: HydraDB's llm_prompt goes in whole.
+  maxContextChars: null,
   maxMemoryResults: 6,
   maxKnowledgeResults: 4,
   requestTimeoutMs: 15000,
@@ -437,9 +438,10 @@ export async function loadConfig(cwd, dataDir) {
     ),
     recallMode: merged.recallMode === "thinking" ? "thinking" : "fast",
     graphContext: parseBoolean(merged.graphContext, DEFAULTS.graphContext, errors, "graphContext"),
+    // A limit that was set but is not usable keeps the text short; only an unset one means no limit.
     maxContextChars: parseNumber(
       merged.maxContextChars,
-      DEFAULTS.maxContextChars,
+      merged.maxContextChars == null ? DEFAULTS.maxContextChars : 7000,
       errors,
       "maxContextChars",
       { min: 512 }
