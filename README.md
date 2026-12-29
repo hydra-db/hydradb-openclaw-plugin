@@ -163,9 +163,9 @@ change.
 - `HYDRADB_BASE_URL` is the API base URL. The default is `https://api.hydradb.com`.
 - `HYDRADB_SEARCH_MODE` is what recall searches: `memory`, `knowledge`, or `both`. The default is
   `memory`.
-- `HYDRADB_CAPTURE_MODE` is how turns are saved. `session-upsert` keeps one memory per session,
-  with its last 50 turns, and updates it after each turn. `turn` saves one memory per turn. `both`
-  does both, and `off` saves no turns. The default is `session-upsert`.
+- `HYDRADB_CAPTURE_MODE` is how turns are saved. `session-upsert` saves a session as one memory for
+  every 50 turns, and updates the newest one after each turn. `turn` saves one memory per turn.
+  `both` does both, and `off` saves no turns. The default is `session-upsert`.
 - `HYDRADB_INGESTION_MODE` is how workspace files are synced: `memory`, `knowledge`, or `auto`.
   The default is `memory`.
 - `HYDRADB_AUTO_RECALL` turns recall before each prompt on or off. The default is `true`.
@@ -322,7 +322,8 @@ to learn the result:
 A call returns an error with code `UNAVAILABLE` when HydraDB cannot be used:
 
 - The plugin has no API key or database.
-- HydraDB answers a save or a status check with 401 or 403.
+- HydraDB answers a save or a status check with 401, 402, or 403. After 402, which means that the
+  account has no credit left, the plugin keeps the unsaved turns and sends them again later.
 - HydraDB answers a status check with another 4xx, for example because the database does not exist.
 - The plugin's own process stopped without an answer.
 
@@ -369,9 +370,10 @@ openclaw agent --session-id conversation-1 --message "My team ships the billing 
 openclaw agent --session-id conversation-1 --message "We moved the billing database to Postgres 16 last month."
 ```
 
-The plugin keeps the latest 50 turns of each session. A turn is one message and its reply. If a
-conversation is longer, start a new session id after every 50 turns, for example `conversation-1b`.
-Recall searches all sessions in the database.
+A conversation can have any number of turns. A turn is one message and its reply. The plugin saves
+the first 50 turns as one memory and then starts the next one. Each new memory repeats the last 2
+turns of the one before it: turns 1 to 50, 49 to 98, 97 to 146, and so on. Recall searches all of
+them.
 
 #### Step 3: Wait until the conversation is ready
 

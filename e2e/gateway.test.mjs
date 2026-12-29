@@ -6,6 +6,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, test } from "node:test";
@@ -388,22 +389,6 @@ describe("capture", { concurrency: 8 }, () => {
     }, TURN_MODE)
   );
 
-  test("a session's memory holds its last 50 turns", () =>
-    withGateway("limit", async (gw) => {
-      await gw.turn("s", P("turn 1"), R("turn 1"));
-      await gw.wait();
-      const state = await gw.sb.state();
-      const [first] = state.sessions.s.turns;
-      for (let i = 2; i < 50; i += 1) state.sessions.s.turns.push({ ...first, user: P(`turn ${i}`), assistant: R(`turn ${i}`) });
-      await gw.sb.writeState(state);
-      for (const i of [50, 51]) await gw.turn("s", P(`turn ${i}`), R(`turn ${i}`));
-      assert.equal((await gw.wait()).status, "completed");
-      const [full, trimmed] = gw.sent().slice(-2).map((item) => item.text);
-      assert.ok(full.includes("turn_count: 50\n") && full.includes(R("turn 1")) && full.includes(R("turn 50")));
-      assert.ok(trimmed.includes("turn_count: 50\n") && !trimmed.includes(R("turn 1")) && trimmed.includes(R("turn 2")) && trimmed.includes(R("turn 51")));
-    })
-  );
-
   test("the reply of a failed run is not saved, in particular not the previous reply with the new prompt", () =>
     withGateway("failedrun", async (gw) => {
       await gw.turn("s", P("freeze"), R("freeze"));
@@ -501,4 +486,208 @@ describe("capture", { concurrency: 8 }, () => {
       assert.ok(gw.isSent(R("ledger")) && !gw.isSent(R("freeze")));
     })
   );
+});
+
+describe("a session longer than 50 turns", { concurrency: 8 }, () => {
+  const PART_1 = "claude-session:s:memory";
+  const PART_2 = "claude-session:s:memory:2";
+  const topic = (number) => `topic ${number}.`;
+  /** The turns a sent memory holds, by the numbers in its text: { headings, topics }. */
+  const turnsIn = ({ text }) => ({
+    headings: [...text.matchAll(/^## Turn (\d+)$/gm)].map((match) => Number(match[1])),
+    topics: [...text.matchAll(/We decided the topic (\d+)\./g)].map((match) => Number(match[1]))
+  });
+  const range = (from, to) => Array.from({ length: to - from + 1 }, (_, index) => from + index);
+  const holds = (item, from, to) => assert.deepEqual(turnsIn(item), { headings: range(from, to), topics: range(from, to) });
+  const say = (gw, number) => gw.turn("s", P(topic(number)), R(topic(number)));
+  const sentIds = (gw) => gw.sent().map((item) => item.source_id);
+  const last = (gw, id) => gw.sent().findLast((item) => item.source_id === id);
+  const only = (id) => (request) => (request.form.memories || "").includes(`"${id}"`);
+
+  /**
+   * The session as version 0.1.1 leaves it after `count` turns, in the format that version writes.
+   * HydraDB has accepted its text unless `saved` is false.
+   */
+  async function writeOldSession(gw, count, { saved = true } = {}) {
+    const now = new Date().toISOString();
+    const turns = range(1, count).map((number) => ({ user: P(topic(number)), assistant: R(topic(number)), savedAt: now }));
+    const text = [
+      "# OpenClaw session\n",
+      `session_id: s\nworkspace: ${path.basename(process.cwd())}\nturn_count: ${count}`,
+      ...turns.map((turn, index) => `\n## Turn ${index + 1}\n\n### User\n${turn.user}\n\n### Assistant\n${turn.assistant}`)
+    ].join("\n");
+    const hash = crypto.createHash("sha256").update(text).digest("hex");
+    await gw.sb.writeState({
+      version: 1,
+      files: {},
+      sessions: {
+        s: { pendingPrompt: "", pendingPromptUpdatedAt: now, updatedAt: now, turns, turnsUpdatedAt: now, ...(saved ? { lastSessionTranscriptHash: hash, lastSessionTranscriptUpdatedAt: now } : {}) }
+      },
+      lastSessionId: "s",
+      lastRecall: null
+    });
+    return text;
+  }
+
+  test("a session of 40 turns from version 0.1.1 goes on in the same memory, with the same text", () =>
+    withGateway("old40", async (gw) => {
+      const text = await writeOldSession(gw, 40);
+      await say(gw, 41);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.deepEqual(sentIds(gw), [PART_1]);
+      holds(gw.sent()[0], 1, 41);
+      assert.equal(gw.sent()[0].title, "OpenClaw session s");
+      assert.ok(gw.sent()[0].text.startsWith(text.replace("turn_count: 40", "turn_count: 41")), "the text of the first 40 turns changed");
+    })
+  );
+
+  test("turn 51 starts a second memory with turns 49 and 50, and the full one is not sent again", () =>
+    withGateway("rollover", async (gw) => {
+      await writeOldSession(gw, 50);
+      await say(gw, 51);
+      await say(gw, 52);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.deepEqual(sentIds(gw), [PART_2, PART_2]);
+      const [first, second] = gw.sent();
+      holds(first, 49, 51);
+      holds(second, 49, 52);
+      assert.match(second.text, /\npart: 2\nturns: 49-52\n/);
+      assert.equal(second.title, "OpenClaw session s, part 2");
+    })
+  );
+
+  test("a full memory that was not saved is sent until it is, while the next one is saved", () =>
+    withGateway("part1fails", async (gw) => {
+      await writeOldSession(gw, 49);
+      gw.sim.setResult("ingest", "500", undefined, only(PART_1));
+      for (const number of [50, 51, 52]) await say(gw, number);
+      await until(() => sentIds(gw).filter((id) => id === PART_2).length === 2, "both versions of the next memory are sent");
+      const first = await gw.wait(2000);
+      assert.deepEqual(counts(first), ["timeout", 1, 1, 0]);
+      assert.match(first.message, /A save has not worked yet/);
+      holds(last(gw, PART_1), 1, 50);
+      holds(last(gw, PART_2), 49, 52);
+
+      gw.sim.setResult("ingest", null);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      const before = gw.sent().length;
+      await say(gw, 53);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.deepEqual(sentIds(gw).slice(before), [PART_2], "the full memory was sent again");
+    })
+  );
+
+  test("a full memory is kept while the account has no credit, and is saved once it has", () =>
+    withGateway("part1credit", async (gw) => {
+      await writeOldSession(gw, 49);
+      gw.sim.setResult("ingest", "402");
+      for (const number of [50, 51]) await say(gw, number);
+      const refused = await gw.wait();
+      assert.equal(refused.error?.code, "UNAVAILABLE", JSON.stringify(refused));
+      gw.sim.setResult("ingest", null);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 2, 0]);
+      holds(last(gw, PART_1), 1, 50);
+      holds(last(gw, PART_2), 49, 51);
+    })
+  );
+
+  test("the next turn saves a full memory that failed, also without memory.awaitIngestion", () =>
+    withGateway("part1next", async (gw) => {
+      await writeOldSession(gw, 49);
+      gw.sim.setResult("ingest", "500", 1);
+      for (const number of [50, 51, 52]) {
+        await say(gw, number);
+        await until(async () => (await gw.sb.state()).sessions.s.turns.at(-1).user === P(topic(number)) && !(await gw.ledger()).some((entry) => entry.unsent && entry.id !== PART_1), `turn ${number} is sent`);
+      }
+      assert.equal((await gw.wait()).status, "completed");
+      assert.deepEqual(sentIds(gw).filter((id) => id === PART_1).length, 2, "the full memory was not sent exactly once more");
+      holds(last(gw, PART_1), 1, 50);
+      holds(last(gw, PART_2), 49, 52);
+    })
+  );
+
+  test("a full memory that HydraDB rejects is reported once and not sent again", () =>
+    withGateway("part1rejected", async (gw) => {
+      await writeOldSession(gw, 50, { saved: false });
+      gw.sim.setResult("ingest", "400", undefined, only(PART_1));
+      await say(gw, 51);
+      const first = await gw.wait();
+      assert.deepEqual(counts(first), ["failed", 0, 1, 1]);
+      assert.deepEqual(first.errors.map(({ id, code }) => [id, code]), [[PART_1, "SAVE_FAILED"]]);
+      await say(gw, 52);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.deepEqual(sentIds(gw).sort(), [PART_1, PART_2, PART_2]);
+    })
+  );
+
+  test("memory.awaitIngestion waits for every memory of the session", () =>
+    withGateway("everypart", async (gw) => {
+      let isProcessing = true;
+      gw.sim.setStatus((id) => (id === PART_1 && isProcessing ? { indexing_status: "processing" } : {}));
+      await writeOldSession(gw, 49);
+      await say(gw, 50);
+      await say(gw, 51);
+      await until(() => sentIds(gw).includes(PART_2), "both memories are sent");
+      assert.deepEqual(counts(await gw.wait(2000)), ["timeout", 1, 1, 0]);
+      isProcessing = false;
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+    })
+  );
+
+  test("turns while saving is off are in no memory and have no number", () =>
+    withGateway("partpause", async (gw) => {
+      await writeOldSession(gw, 49);
+      await say(gw, 50);
+      await gw.call("memory.setCapture", { enabled: false });
+      for (const secret of ["secret one", "secret two"]) await gw.turn("s", P(secret), R(secret));
+      await gw.call("memory.setCapture", { enabled: true });
+      await say(gw, 51);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 2, 0]);
+      assert.deepEqual(sentIds(gw), [PART_1, PART_2]);
+      holds(gw.sent()[1], 49, 51);
+      assert.ok(!gw.isSent("secret"));
+    })
+  );
+
+  test("capture mode both saves each turn and both memories after a failure", () =>
+    withGateway(
+      "partboth",
+      async (gw) => {
+        await writeOldSession(gw, 49);
+        gw.sim.setResult("ingest", "500", 2);
+        await say(gw, 50);
+        await until(() => gw.sent().length === 2, "both saves of turn 50 failed");
+        await say(gw, 51);
+        assert.deepEqual(counts(await gw.wait()), ["completed", 0, 4, 0]);
+        const pairs = gw.sent().filter((item) => item.user_assistant_pairs).map((item) => item.user_assistant_pairs[0].assistant);
+        assert.deepEqual(pairs, [R(topic(50)), R(topic(50)), R(topic(51))]);
+        holds(last(gw, PART_1), 1, 50);
+        holds(last(gw, PART_2), 49, 51);
+        const { pendingCaptures, unsavedParts } = (await gw.sb.state()).sessions.s;
+        assert.deepEqual([pendingCaptures, unsavedParts], [[], []]);
+      },
+      { settings: { HYDRADB_CAPTURE_MODE: "both" } }
+    ));
+
+  test("ingest --session saves every memory of the session, and then only the current one", () =>
+    withGateway(
+      "partcommand",
+      async (gw) => {
+        await writeOldSession(gw, 50, { saved: false });
+        await say(gw, 51);
+        await until(async () => (await gw.sb.state()).sessions.s.firstTurn === 49, "turn 51 is recorded");
+        assert.equal(gw.sent().length, 0, "capture mode off sent something");
+        const json = await gw.sb.run(["ingest", "--session", "--json", "s"]);
+        assert.deepEqual(JSON.parse(json.stdout), { sessionId: "s", turnCount: 51, sourceId: PART_2 });
+        assert.deepEqual(sentIds(gw).sort(), [PART_1, PART_2]);
+        holds(last(gw, PART_1), 1, 50);
+        holds(last(gw, PART_2), 49, 51);
+        assert.deepEqual(counts(await gw.wait()), ["completed", 0, 2, 0]);
+
+        const text = await gw.sb.run(["ingest", "--session", "s"]);
+        assert.equal(text.stdout, "Stored session s in HydraDB as one upserted memory with turns 49-51.\n");
+        assert.deepEqual(sentIds(gw).slice(2), [PART_2]);
+      },
+      { settings: { HYDRADB_CAPTURE_MODE: "off" } }
+    ));
 });

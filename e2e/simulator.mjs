@@ -26,6 +26,7 @@ export const FAMILIES = {
 export const RESULTS = {
   "400": { status: 400, recorded: true },
   "401": { status: 401, recorded: true },
+  "402": { status: 402, code: "PLAN_LIMITED", message: "credit limit reached" },
   "403": { status: 403, code: "FORBIDDEN", message: "insufficient role for this action" },
   "404": { status: 404, recorded: true },
   "429": { status: 429, code: "RATE_LIMITED", message: "rate limit exceeded", headers: { "retry-after": "1" } },
@@ -169,8 +170,9 @@ export async function startSimulator({ slowMs = 3500 } = {}) {
     request.family = family;
     requests.push(request);
 
-    const resultName = family ? plan[family]?.name : undefined;
-    if (resultName && plan[family].times != null && --plan[family].times <= 0) delete plan[family];
+    const planned = plan[family]?.matches(request) ? plan[family] : undefined;
+    const resultName = planned?.name;
+    if (planned?.times != null && --planned.times <= 0) delete plan[family];
     const send = ({ status, headers, body }) => {
       if (res.destroyed) {
         return;
@@ -223,13 +225,13 @@ export async function startSimulator({ slowMs = 3500 } = {}) {
     requests,
     /**
      * Answer `family` with the named result from RESULTS, or the recorded good answer when null;
-     * with `times`, only that many requests get it.
+     * with `times`, only that many requests get it, and with `matches`, only those it is true for.
      */
-    setResult(family, resultName, times) {
+    setResult(family, resultName, times, matches = () => true) {
       if (resultName == null) {
         delete plan[family];
       } else {
-        plan[family] = { name: resultName, times };
+        plan[family] = { name: resultName, times, matches };
       }
     },
     /** `status(id)` returns the fields that override a status entry's `indexing_status: "completed"`. */
