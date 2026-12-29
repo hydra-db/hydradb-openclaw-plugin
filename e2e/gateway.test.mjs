@@ -83,7 +83,7 @@ async function withGateway(label, body, { settings = {}, slowMs = 3000 } = {}) {
     hooks,
     load,
     shared,
-    prompt: (session, prompt, run = `${session}-run`) => inEnv(() => hooks.before_prompt_build({ prompt, messages: [] }, { sessionId: session, sessionKey: `agent:main:${session}`, runId: run })),
+    prompt: (session, prompt, run = `${session}-run`, messages = []) => inEnv(() => hooks.before_prompt_build({ prompt, messages }, { sessionId: session, sessionKey: `agent:main:${session}`, runId: run })),
     end: (session, reply, run = `${session}-run`, extra = {}) =>
       inEnv(() => hooks.agent_end({ success: true, messages: [{ role: "assistant", content: [{ type: "text", text: reply }] }], ...extra }, { sessionId: session, sessionKey: `agent:main:${session}`, runId: run })),
     turns: 0,
@@ -384,6 +384,26 @@ describe("capture", { concurrency: 8 }, () => {
       assert.deepEqual(counts(await gw.wait(5000)), ["completed", 0, 1, 0]);
       assert.ok(!gw.isSent("review"));
       assert.equal(gw.sim.count("query"), searches);
+    }, { settings: { HYDRADB_AUTO_RECALL: "true" } })
+  );
+
+  test("a memory that the history still has is not added again; it is after a compaction, and to a prompt sent again", () =>
+    withGateway("known-memory", async (gw) => {
+      const answer = (text) => gw.sim.setQueryChunks("memory", [{ id: "n1", chunk_content: text }], `# Instructions\n\n## Results\n\n### 1. Note\n- **Relevance:** 0.70\n- **Id:** n1\n\n**Original content:**\n${text}\n`);
+      const recall = async (messages) => (await gw.prompt("s", P("freeze"), "s-run", messages))?.prependContext ?? "";
+      // As OpenClaw 2026.12.23 keeps a prompt: the user's text, and beside it what the model got.
+      const kept = (context) => ({ role: "user", content: P("freeze"), __openclaw: { modelPromptProjection: { version: 1, text: `${context}\n\n${P("freeze")}` } } });
+      const reply = { role: "assistant", content: [{ type: "text", text: R("freeze") }] };
+
+      answer("The freeze starts on Friday.");
+      const context = await recall([]);
+      assert.match(context, /starts on Friday/);
+      assert.equal(await recall([kept(context), reply]), "");
+      assert.equal(await recall([{ role: "user", content: P("freeze") }, reply]), context, "2026.6.35 does not keep it");
+      assert.equal(await recall([{ role: "user", content: "A summary of the conversation so far." }, reply]), context, "after a compaction");
+      assert.equal(await recall([kept(context)]), context, "the prompt sent again");
+      answer("The freeze moved to Monday.");
+      assert.match(await recall([kept(context), reply]), /moved to Monday/);
     }, { settings: { HYDRADB_AUTO_RECALL: "true" } })
   );
 

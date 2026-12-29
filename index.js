@@ -74,6 +74,20 @@ function lastAssistantMessage(messages = []) {
 }
 
 /**
+ * The recalled text of earlier turns that the model gets again with this prompt. OpenClaw 2026.12.23
+ * keeps what a plugin adds to a prompt in the session's history, beside the user's own text, until a
+ * compaction. 2026.6.35 does not, so there it is "". A retry can have its own prompt as the last
+ * message, so only turns with a reply count.
+ */
+function earlierContext(messages) {
+  if (!Array.isArray(messages)) return ""
+  const replied = messages.slice(0, messages.findLastIndex((m) => m?.role === "assistant") + 1)
+  return replied
+    .flatMap((m) => String(m?.__openclaw?.modelPromptProjection?.text ?? "").match(/<hydradb-context>[\s\S]*?<\/hydradb-context>/g) ?? [])
+    .join("\n")
+}
+
+/**
  * OpenClaw plugin entry: registers typed hooks over the shared HydraDB engine.
  *
  * - before_prompt_build: recall relevant memory and prepend it to the prompt.
@@ -104,7 +118,12 @@ export default function hydradb(api) {
     if (!prompt || isInternalRun(ctx)) return undefined
     const sessionId = ctx?.sessionId ?? ctx?.runId ?? "openclaw"
     const ingested = ingestion.startTurn({ sessionId, runId: ctx?.runId, prompt })
-    const input = { session_id: sessionId, prompt, ...(ingested ? {} : { ingestion_paused: true }) }
+    const input = {
+      session_id: sessionId,
+      prompt,
+      earlier_context: earlierContext(event?.messages),
+      ...(ingested ? {} : { ingestion_paused: true }),
+    }
     const recalled = parseContext(
       await engine.run("user-prompt-submit", JSON.stringify(input), {
         lane: turnLane(sessionId),

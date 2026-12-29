@@ -185,6 +185,48 @@ test("a long user message is not repeated by llm_prompt", async () => {
   assert.match(context, /\*\*Original content:\*\*\nhi/);
 });
 
+test("what an earlier block of the conversation has is not added again", async () => {
+  const train = "Trains leave on Thursdays.\nDana owns the train.";
+  const earlierContext = await promptBlock(answer([train, "Freeze starts on Friday."]));
+  const context = await promptBlock(answer(["Rollbacks need two people.", train]), { earlierContext });
+  assert.match(context, /### 1\. Note[\s\S]*Rollbacks need two people\./);
+  assert.doesNotMatch(context, /Trains leave|### 2\. /);
+  assert.match(context, /=== MEMORY CONTEXT ===\nResults and facts that are in an earlier hydradb-context block/);
+  assert.equal(await promptBlock(answer([train]), { earlierContext }), "");
+  assert.match(await promptBlock(answer([`${train}\nLee owns it from May.`]), { earlierContext }), /Trains leave[\s\S]*Lee owns it from May\./, "a result with one new line is not whole");
+  assert.equal(await promptBlock(answer([train]), { earlierContext: "" }), await promptBlock(answer([train])));
+});
+
+test("a session memory whose turn count alone changed is not added again", async () => {
+  const session = (turns) => `# OpenClaw session\n\nsession_id: s1\nturn_count: ${turns}\n\n## Turn 1\n\n### User\nThe codeword is heron.`;
+  const earlierContext = await promptBlock(answer([session(1)]));
+  assert.equal(await promptBlock(answer([session(2)]), { earlierContext }), "");
+  assert.match(await promptBlock(answer([`${session(2)}\n\n## Turn 2\n\n### User\nAnd the backup is otter.`]), { earlierContext }), /heron[\s\S]*otter/);
+});
+
+test("a fact is not added again with another label, relevance or citation", async () => {
+  const facts = (...lines) => ({ chunks: [], llm_prompt: `${HEAD}## Related facts\n\nFacts from the knowledge graph that connect entities in the results.\n\n${lines.join("\n")}` });
+  const earlierContext = await promptBlock(facts('- [P1] **Ana** -joined→ **Atlas** (relevance 0.40) [1][2]\n  - evidence: "Ana joined Atlas."'));
+  const again = '- [P2] **Ana** -joined→ **Atlas** (relevance 0.10) [3]\n  - evidence: "Ana joined Atlas."';
+  assert.equal(await promptBlock(facts(again), { earlierContext }), "");
+  const context = await promptBlock(facts(again, "- [P3] **Ana** -leads→ **Atlas** (relevance 0.05)"), { earlierContext });
+  assert.match(context, /## Related facts\n[\s\S]*leads/);
+  assert.doesNotMatch(context, /joined/);
+  assert.match(await promptBlock(facts('- [P1] **Ana** -joined→ **Atlas**\n  - evidence: "Ana came back in May."'), { earlierContext }), /came back in May/);
+});
+
+test("an answer computed for this query and a warning stay when every result is known", async () => {
+  const earlierContext = await promptBlock(answer(["Freeze starts on Friday."]));
+  for (const section of ["## Table query\n\n| total |\n| --- |\n| 7 |", "## Code search\n\nAnswers from searching the connected code repositories.\n\nSee deploy.go."]) {
+    const { chunks, llm_prompt } = answer(["Freeze starts on Friday."]);
+    assert.ok((await promptBlock({ chunks, llm_prompt: `${llm_prompt}\n${section}` }, { earlierContext })).includes(section), section);
+    assert.ok((await promptBlock({ chunks: [], llm_prompt: `${HEAD}${section}` }, { earlierContext })).includes(section), section);
+  }
+  const context = await promptBlock({ ...answer(["Freeze starts on Friday."]), warnings: [{ code: "PARTIAL" }] }, { earlierContext });
+  assert.match(context, /PARTIAL/);
+  assert.doesNotMatch(context, /Freeze/);
+});
+
 test("recall keeps SDK error handling and timeout cancellation", async () => {
   let calls = 0;
   const failing = new HydraClient({ apiKey: "test", tenantId: "db", fetch: async () => {

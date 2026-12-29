@@ -87,6 +87,55 @@ function usesServerPrompt(result) {
   return Boolean(result?.llmPrompt) && (result.chunks.length > 0 || !/^No results found for this query\.$/m.test(result.llmPrompt));
 }
 
+// The parts of HydraDB's rendering: a text before the first section, the sections, and in "## Results"
+// one part per result, which starts like "### 2. Title" with its details on the next line. Stored
+// text can have headings too, so only the names HydraDB uses count.
+const RESULT_START = "### R?\\d+\\. .*\\n- \\*\\*(?:Relevance|Linked from|Collection|Type|Id):";
+const SECTION_START = "## (?:Results|Related facts|Temporal facts|Code search|Source lists|Graph queries|Graph facts|Sources)\\n";
+const PARTS = new RegExp(`^(?=${RESULT_START}|${SECTION_START})`, "m");
+const RESULT = new RegExp(`^${RESULT_START}`);
+const FACTS = /^## (?:Related|Temporal) facts\n/;
+
+const textLines = (text) => text.split("\n").map((line) => line.trim()).filter(Boolean);
+
+// One fact has another label, relevance and citations in each search.
+const factLine = (line) =>
+  line.replace(/^- \[P\d+\] /, "- ").replace(/ \(relevance [\d.]+\)/, "").replace(/(?: ?\[R?\d+\])+$/, "");
+
+// `result` without what the blocks in `earlierContext` have already. A result or fact is left out
+// only when every line of its text is in there. When nothing new is left, only the warnings stay.
+function onlyNew(result, earlierContext) {
+  const earlier = new Set(textLines(earlierContext).flatMap((line) => [line, factLine(line)]));
+  let hasNew = false;
+  let leftOut = false;
+  const parts = result.llmPrompt.split(PARTS).map((part) => {
+    if (RESULT.test(part)) {
+      const text = part.slice(Math.max(0, part.search(/^\*\*(?:Original|Enriched) content:\*\*/m)));
+      // The turn count of a session memory changes with every save.
+      if (textLines(text).every((line) => earlier.has(line) || /^(?:turn_count: \d+|---)$/.test(line))) {
+        leftOut = true;
+        return "";
+      }
+      hasNew = true;
+      return part;
+    }
+    if (FACTS.test(part)) {
+      const [heading, ...facts] = part.split(/^(?=- )/m);
+      const newFacts = facts.filter((fact) => !textLines(fact).every((line) => earlier.has(factLine(line))));
+      leftOut ||= newFacts.length < facts.length;
+      hasNew ||= newFacts.length > 0;
+      return newFacts.length ? heading + newFacts.join("") : "";
+    }
+    // Any other section answers this query. The list of sources only describes the results.
+    hasNew ||= /^## (?!Results\n|Sources\n)/m.test(part);
+    return part;
+  });
+  if (!hasNew) return { warnings: result.warnings };
+  return leftOut ? { ...result, llmPrompt: `${LEFT_OUT_NOTE}\n${parts.join("")}` } : result;
+}
+
+const LEFT_OUT_NOTE = "Results and facts that are in an earlier hydradb-context block of this conversation are left out here.";
+
 // The text of one result set, under the MEMORY/KNOWLEDGE label the plugin needs to keep two of
 // them apart. HydraDB's own rendering (llm_prompt) goes in whole. A response without one is
 // rendered here after HydraDB's documented `buildContextString` reference formatter
@@ -202,8 +251,15 @@ function fitSections(sections, limit) {
   return sections.map((section) => truncateMarked(section, share, blockCutMarker)).join(separator);
 }
 
-export function buildHydraContextBlock({ query, memory, knowledge, errors, maxContextChars }) {
+/**
+ * The text recall puts in the prompt, "" when there is nothing to add.
+ *
+ * `earlierContext` is for a host that keeps this text in the history it sends to the model with
+ * every later turn: the blocks in that history. What they have already is not added again.
+ */
+export function buildHydraContextBlock({ query, memory, knowledge, errors, maxContextChars, earlierContext }) {
   const sections = [["MEMORY", memory], ["KNOWLEDGE", knowledge]]
+    .map(([label, result]) => [label, earlierContext && usesServerPrompt(result) ? onlyNew(result, earlierContext) : result])
     .filter(([, result]) =>
       usesServerPrompt(result) ||
       result?.chunks?.length ||
