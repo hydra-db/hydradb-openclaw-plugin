@@ -562,7 +562,7 @@ describe("a session longer than 50 turns", { concurrency: 8 }, () => {
       gw.sim.setResult("ingest", "500", undefined, only(PART_1));
       for (const number of [50, 51, 52]) await say(gw, number);
       await until(() => sentIds(gw).filter((id) => id === PART_2).length === 2, "both versions of the next memory are sent");
-      const first = await gw.wait(2000);
+      const first = await gw.wait(4000);
       assert.deepEqual(counts(first), ["timeout", 1, 1, 0]);
       assert.match(first.message, /A save has not worked yet/);
       holds(last(gw, PART_1), 1, 50);
@@ -843,6 +843,23 @@ describe("a save that HydraDB dropped", { concurrency: 8 }, () => {
       gw.sim.setResult("query", "empty_list", undefined, isSearch);
       assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
       assert.equal(gw.sent().length, 3);
+    })
+  );
+
+  test("a save that HydraDB reports as failed because of the one before it is sent again once", () =>
+    withGateway("overlapfails", async (gw) => {
+      const ERRORED = { indexing_status: "errored", error_code: "E7001", error_message: "Please try again." };
+      gw.sim.setStatus(() => (gw.sent().length === 2 ? ERRORED : {}));
+      await talk(gw, "freeze", "ledger");
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.equal(gw.sent().length, 3);
+
+      gw.sim.setStatus(() => ERRORED);
+      await until(async () => !(await gw.ledger()).length, "the memory is forgotten");
+      await talk(gw, "rota", "invoice");
+      const reply = await gw.wait();
+      assert.deepEqual([counts(reply), reply.errors[0].code], [["failed", 0, 0, 1], "E7001"]);
+      assert.equal(gw.sent().length, 6);
     })
   );
 

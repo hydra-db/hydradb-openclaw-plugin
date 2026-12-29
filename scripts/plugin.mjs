@@ -855,13 +855,15 @@ const SEARCH_CHARS = 500;
 const MATCH_CHARS = 100;
 
 /**
- * Which of `finished` HydraDB has with their newest text: those whose last turn a search finds.
- * One it does not find for 3 rounds is unsent again. One whose search failed is looked for again
- * in the next round.
+ * Which of `verdicts` HydraDB has with their newest text: those whose last turn a search finds.
+ * One it does not find for 3 rounds is unsent again, and so is one with an error. One whose search
+ * failed is looked for again in the next round.
  */
-async function checkNewest({ dataDir, configResult }, finished, entries, { deadline, poll_ms: pollMs }) {
+async function checkNewest({ dataDir, configResult }, verdicts, entries, { deadline, poll_ms: pollMs }) {
   const found = [];
   const missing = [];
+  const finished = verdicts.filter((verdict) => verdict.result === "completed");
+  const failed = verdicts.filter((verdict) => verdict.result === "failed").map((verdict) => entries.get(verdict.id));
   const client = createClient(configResult, dataDir);
   for (let at = 0; at < finished.length && Date.now() < deadline; at += SEARCHES_AT_ONCE) {
     const timeoutMs = Math.max(1000, Math.min(configResult.config.requestTimeoutMs, deadline - Date.now()));
@@ -880,17 +882,17 @@ async function checkNewest({ dataDir, configResult }, finished, entries, { deadl
     };
     await Promise.all(finished.slice(at, at + SEARCHES_AT_ONCE).map(search));
   }
-  if (missing.length) {
+  for (const [lost, graceMs] of [[missing, 3 * pollMs], [failed, 0]]) {
     // When the ledger is busy, the next round tries again.
-    await markMissing(dataDir, ingestScope(configResult.config), missing, 3 * pollMs).catch(() => {});
+    if (lost.length) await markMissing(dataDir, ingestScope(configResult.config), lost, graceMs).catch(() => {});
   }
   return found;
 }
 
 /**
  * Read the status of `ids` every `poll_ms` until every one is finished, one has to be sent
- * first, or `timeout_ms` has passed. A memory that HydraDB can have dropped is finished when search
- * finds its newest text.
+ * first, or `timeout_ms` has passed. A memory whose newest text HydraDB can have dropped is finished
+ * when search finds that text.
  * @returns { settled: [{ id, seenAt, result, code, message }], unsent: [id] }
  */
 async function pollSources(runtime, input) {
@@ -923,7 +925,7 @@ async function pollSources(runtime, input) {
       .filter((id) => statuses.has(id))
       .map((id) => ({ id, ...judgeStatus(entries.get(id), statuses.get(id), seenAt) }))
       .filter((verdict) => verdict.result);
-    const isUnsure = ({ id, result }) => result === "completed" && entries.get(id)?.newest;
+    const isUnsure = ({ id }) => entries.get(id)?.newest;
     settle(verdicts.filter((verdict) => !isUnsure(verdict)));
     settle(await checkNewest(runtime, verdicts.filter(isUnsure), entries, { deadline, poll_ms: input.poll_ms }));
     const left = deadline - Date.now();

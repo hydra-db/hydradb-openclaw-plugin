@@ -260,12 +260,12 @@ async function readPending(file) {
 //   acceptedAt  when HydraDB last accepted the id
 //   unsent      the newest text of the id is not accepted yet
 //   error       { code, message }: the id cannot be saved, kept until a caller was told
-// HydraDB can drop a save that arrives while it processes the one before it, and still report
-// `completed` (ENG-5738). A memory of a session that was saved so has also:
+// HydraDB can drop a save that arrives while it processes the one before it, and then report
+// `completed` for the older text, or an error (ENG-5738). A memory of a session saved like that has also:
 //   overlaps    the save before this one is not known to be finished
 //   newest      { title, text }: what was sent, until search has found its last turn
 //   missedAt    when search first did not find it
-//   resend      it is unsent because search did not find it, so `newest` is sent once more
+//   resend      it is unsent because HydraDB dropped it, so `newest` is sent once more
 // When HydraDB has the fix, search always finds the last turn and nothing is sent again. These
 // fields, markMissing() and checkNewest() in plugin.mjs can then be removed.
 const PENDING_INGEST = "pending-ingest.json";
@@ -339,7 +339,7 @@ export async function markAccepted(dataDir, scope, ids, texts = new Map()) {
 }
 
 /**
- * Record that search did not find the newest text of `entries`, as they were read. After `graceMs`,
+ * Record that HydraDB does not have the newest text of `entries`, as they were read. After `graceMs`,
  * as search can be a little behind the status, the text is unsent again.
  */
 export async function markMissing(dataDir, scope, entries, graceMs) {
