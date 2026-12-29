@@ -51,7 +51,8 @@ export const DEFAULTS = {
   ingestionMode: "memory",
   recallMode: "fast",
   graphContext: true,
-  maxContextChars: 7000,
+  // No limit on the injected context: HydraDB's llm_prompt goes in whole.
+  maxContextChars: null,
   maxMemoryResults: 6,
   maxKnowledgeResults: 4,
   requestTimeoutMs: 15000,

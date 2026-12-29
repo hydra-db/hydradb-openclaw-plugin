@@ -1,5 +1,5 @@
 import { createHydraWrapper, classifyIngestion } from "./hydra/index.mjs";
-import { chunkCutMarker, redactSecrets, truncateMarked, unwrapAppKnowledgeEnvelope } from "./sanitize.mjs";
+import { chunkCutMarker, redactSecrets, splitAppKnowledgeEnvelope, truncateMarked, unwrapAppKnowledgeEnvelope } from "./sanitize.mjs";
 
 const DEFAULT_API_BASE = "https://api.hydradb.com";
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
@@ -389,18 +389,29 @@ function normalizeChunk(chunk) {
   };
 }
 
+// HydraDB's own Markdown rendering of the whole result, made to be put in a prompt as it is. It
+// prints each chunk's stored text, so a synced workspace file shows up as its JSON envelope; put
+// the file's text there instead, as chunk recall does.
+function normalizeLlmPrompt(response, rawChunks) {
+  let prompt = typeof response?.llm_prompt === "string" ? response.llm_prompt.trim() : "";
+  for (const chunk of prompt ? rawChunks : []) {
+    const parts = splitAppKnowledgeEnvelope(chunk?.chunk_content);
+    if (parts) {
+      prompt = prompt.replaceAll(parts.envelope, () => parts.prose);
+    }
+  }
+  return redactSecrets(prompt);
+}
+
 // Reads the historical snake_case retrieval shape. Its input already arrives
 // snake_cased: recall flows through the wrapper's single normalization seam
 // (scripts/lib/hydra/), which unwraps and snake_cases every SDK response, and
 // the check/golden fixtures are authored snake_case. The polymorphic normalizer
 // is otherwise kept verbatim - it still tolerates the many v1 field spellings.
 export function normalizeRetrievalResponse(response) {
-  const rawChunks = response?.chunks || response?.results || response?.context || [];
-  const chunks = Array.isArray(rawChunks)
-    ? rawChunks
-        .map((chunk) => normalizeChunk(chunk))
-        .filter((chunk) => chunk.text)
-    : [];
+  const found = response?.chunks || response?.results || response?.context;
+  const rawChunks = Array.isArray(found) ? found : [];
+  const chunks = rawChunks.map((chunk) => normalizeChunk(chunk)).filter((chunk) => chunk.text);
 
   const graphContext = {
     queryPathsDetailed: extractDetailedQueryPaths(response),
@@ -415,6 +426,7 @@ export function normalizeRetrievalResponse(response) {
 
   return {
     chunks,
+    llmPrompt: normalizeLlmPrompt(response, rawChunks),
     ...(response?.tabular_data != null ? { tabularData: redactStructured(response.tabular_data) } : {}),
     ...(response?.temporal_facts != null ? { temporalFacts: redactStructured(response.temporal_facts) } : {}),
     ...(response?.warnings != null ? { warnings: redactStructured(response.warnings) } : {}),

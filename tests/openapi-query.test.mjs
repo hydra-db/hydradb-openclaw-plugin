@@ -98,6 +98,15 @@ test("agent context includes bounded table and warnings from real recall", async
   assert.ok(context.length <= 1200); assert.match(context, /omitted/i);
 });
 
+test("recall redacts a secret inside llm_prompt", async () => {
+  const secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH";
+  const client = new HydraClient({ apiKey: "test-key", tenantId: "db", fetch: async () =>
+    new Response(JSON.stringify({ success: true, data: { chunks: [{ chunk_content: "The deploy key" }], llm_prompt: `The deploy key is ${secret} for now` } }), { status: 200, headers: { "content-type": "application/json" } }) });
+  const context = buildHydraContextBlock({ query: "q", memory: await client.recallMemories("q") });
+  assert.ok(!context.includes(secret));
+  assert.match(context, /The deploy key is \[REDACTED:[^\]]+\] for now/);
+});
+
 test("recall keeps SDK error handling and timeout cancellation", async () => {
   let calls = 0;
   const failing = new HydraClient({ apiKey: "test", tenantId: "db", fetch: async () => {
