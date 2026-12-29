@@ -198,8 +198,9 @@ modes are the same as in the other HydraDB plugins, and [`CONTRACT.md`](CONTRACT
 
 After you allow conversation access and restart the gateway, every agent turn uses the plugin.
 Recall runs before each prompt. When OpenClaw keeps the recalled text in the history of the
-conversation, as 2026.12.23 does, a memory that is still in the history is not added again. Capture
-saves each turn after the reply. A turn whose agent run failed is not saved.
+conversation, as 2026.12.23 does, a memory that is still in the history is not added again until the
+history fills half of the model's context window. Capture saves each turn after the reply. A turn
+whose agent run failed is not saved.
 
 ### Skills
 

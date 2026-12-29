@@ -87,43 +87,63 @@ function usesServerPrompt(result) {
   return Boolean(result?.llmPrompt) && (result.chunks.length > 0 || !/^No results found for this query\.$/m.test(result.llmPrompt));
 }
 
-// The parts of HydraDB's rendering: a text before the first section, the sections, and in "## Results"
-// one part per result, which starts like "### 2. Title" with its details on the next line. Stored
-// text can have headings too, so only the names HydraDB uses count.
-const RESULT_START = "### R?\\d+\\. .*\\n- \\*\\*(?:Relevance|Linked from|Collection|Type|Id):";
-const SECTION_START = "## (?:Results|Related facts|Temporal facts|Code search|Source lists|Graph queries|Graph facts|Sources)\\n";
+// The parts of HydraDB's rendering: the text before the first section, each section's start, and each
+// result, which starts like "### 2. Title\n- **Relevance:** 0.97". Stored text can have headings too,
+// so a section counts only with the sentence HydraDB puts under its name.
+const RESULT_START = "### (?:\\d+\\. .*\\n- \\*\\*Relevance:\\*\\* \\d|R\\d+\\. .*\\n- \\*\\*(?:Linked from|Collection|Type|Category|Id):)";
+const SECTION_START = `## .+\\n\\n(?:${[
+  "The chunks retrieved for this query",
+  "The results for this query",
+  "Facts from the knowledge graph",
+  "Dated facts relevant to this query",
+  "Answers from searching the connected",
+  "Counts and lists of the collection",
+  "The graph queries the search ran",
+  "What the knowledge graph records",
+  "The documents the results above came from"
+].join("|")})`;
 const PARTS = new RegExp(`^(?=${RESULT_START}|${SECTION_START})`, "m");
+const BLOCK_PARTS = new RegExp(`^(?=${RESULT_START}|${SECTION_START}|=== (?:MEMORY|KNOWLEDGE) |</hydradb-context>)`, "m");
 const RESULT = new RegExp(`^${RESULT_START}`);
 const FACTS = /^## (?:Related|Temporal) facts\n/;
 
-const textLines = (text) => text.split("\n").map((line) => line.trim()).filter(Boolean);
+// What stays the same when another search returns the same result: not its number, its relevance and
+// the time of its last save, nor the turn count in a session memory.
+const sameResult = (part) =>
+  part
+    .replace(/^### R?\d+\. /, "")
+    .replace(/\*\*Relevance:\*\* [\d.]+/, "")
+    .replace(/\*\*Last updated:\*\* \S+/, "")
+    .replace(/^turn_count: \d+$/m, "")
+    .replace(/\n---\s*$/, "")
+    .trim();
 
-// One fact has another label, relevance and citations in each search.
-const factLine = (line) =>
-  line.replace(/^- \[P\d+\] /, "- ").replace(/ \(relevance [\d.]+\)/, "").replace(/(?: ?\[R?\d+\])+$/, "");
+// The same for a fact: not its label, relevance and citations.
+const sameFact = (fact) =>
+  fact.replace(/^- \[P\d+\] /, "- ").replace(/ \(relevance [\d.]+\)/, "").replace(/(?: ?\[R?\d+\])+$/m, "").trim();
 
-// `result` without what the blocks in `earlierContext` have already. A result or fact is left out
-// only when every line of its text is in there. When nothing new is left, only the warnings stay.
+const splitFacts = (section) => section.split(/^(?=- )/m);
+
+// `result` without the results and facts that the blocks in `earlierContext` have already. When
+// nothing new is left, only the warnings stay.
 function onlyNew(result, earlierContext) {
-  const earlier = new Set(textLines(earlierContext).flatMap((line) => [line, factLine(line)]));
+  const earlier = new Set(
+    earlierContext.split(BLOCK_PARTS).flatMap((part) => (FACTS.test(part) ? splitFacts(part).map(sameFact) : RESULT.test(part) ? [sameResult(part)] : []))
+  );
   let hasNew = false;
   let leftOut = false;
   const parts = result.llmPrompt.split(PARTS).map((part) => {
     if (RESULT.test(part)) {
-      const text = part.slice(Math.max(0, part.search(/^\*\*(?:Original|Enriched) content:\*\*/m)));
-      // The turn count of a session memory changes with every save.
-      if (textLines(text).every((line) => earlier.has(line) || /^(?:turn_count: \d+|---)$/.test(line))) {
-        leftOut = true;
-        return "";
-      }
-      hasNew = true;
-      return part;
+      const isNew = !earlier.has(sameResult(part));
+      hasNew ||= isNew;
+      leftOut ||= !isNew;
+      return isNew ? part : "";
     }
     if (FACTS.test(part)) {
-      const [heading, ...facts] = part.split(/^(?=- )/m);
-      const newFacts = facts.filter((fact) => !textLines(fact).every((line) => earlier.has(factLine(line))));
-      leftOut ||= newFacts.length < facts.length;
+      const [heading, ...facts] = splitFacts(part);
+      const newFacts = facts.filter((fact) => !earlier.has(sameFact(fact)));
       hasNew ||= newFacts.length > 0;
+      leftOut ||= newFacts.length < facts.length;
       return newFacts.length ? heading + newFacts.join("") : "";
     }
     // Any other section answers this query. The list of sources only describes the results.

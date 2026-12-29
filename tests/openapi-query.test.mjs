@@ -185,22 +185,45 @@ test("a long user message is not repeated by llm_prompt", async () => {
   assert.match(context, /\*\*Original content:\*\*\nhi/);
 });
 
-test("what an earlier block of the conversation has is not added again", async () => {
+// An answer with HydraDB's section text, for results given as { id: text }.
+const RESULTS = "## Results\n\nThe chunks retrieved for this query, ranked by relevance to it. Cite them by number, e.g. [1].\n\n";
+const found = (results, relevance = 0.7) => ({
+  chunks: Object.entries(results).map(([id, text]) => ({ id, chunk_content: text })),
+  llm_prompt: `${HEAD}${RESULTS}${Object.entries(results).map(([id, text], i) => `### ${i + 1}. ${id}\n- **Relevance:** ${relevance.toFixed(2)} · **Type:** memory\n- **Id:** ${id} · **Last updated:** 2026-12-29T18:59:0${i}.1Z\n\n**Original content:**\n${text}\n`).join("\n---\n\n")}`
+});
+
+test("a result that an earlier block of the conversation has is not added again", async () => {
   const train = "Trains leave on Thursdays.\nDana owns the train.";
-  const earlierContext = await promptBlock(answer([train, "Freeze starts on Friday."]));
-  const context = await promptBlock(answer(["Rollbacks need two people.", train]), { earlierContext });
-  assert.match(context, /### 1\. Note[\s\S]*Rollbacks need two people\./);
-  assert.doesNotMatch(context, /Trains leave|### 2\. /);
-  assert.match(context, /=== MEMORY CONTEXT ===\nResults and facts that are in an earlier hydradb-context block/);
-  assert.equal(await promptBlock(answer([train]), { earlierContext }), "");
-  assert.match(await promptBlock(answer([`${train}\nLee owns it from May.`]), { earlierContext }), /Trains leave[\s\S]*Lee owns it from May\./, "a result with one new line is not whole");
-  assert.equal(await promptBlock(answer([train]), { earlierContext: "" }), await promptBlock(answer([train])));
+  const earlierContext = [await promptBlock(found({ train, freeze: "Freeze starts on Friday." })), await promptBlock(found({ rota: "Lee has the rota." }))].join("\n");
+  const context = await promptBlock(found({ rollback: "Rollbacks need two people.", freeze: "Freeze starts on Friday.", train }, 0.4), { earlierContext });
+  assert.match(context, /=== MEMORY CONTEXT ===\nResults and facts that are in an earlier hydradb-context block[\s\S]*### 1\. rollback[\s\S]*Rollbacks need two people\./);
+  assert.doesNotMatch(context, /Trains leave|Freeze starts|### [23]\. /);
+  assert.equal(await promptBlock(found({ train }), { earlierContext }), "");
+  assert.equal(await promptBlock(found({ rota: "Lee has the rota." }), { earlierContext }), "");
+  assert.equal(await promptBlock(found({ train }), { earlierContext: "" }), await promptBlock(found({ train })));
+});
+
+test("a result with other text or from another source is added whole", async () => {
+  const earlierContext = await promptBlock(found({ alice: "name: Alice\nrole: admin", bob: "name: Bob\nrole: viewer", "prod.env": "PORT=8080" }));
+  for (const results of [{ alice: "name: Alice\nrole: viewer" }, { "staging.env": "PORT=8080" }, { alice: "name: Alice\nrole: admin\nsince: May" }]) {
+    assert.equal(await promptBlock(found(results), { earlierContext }), await promptBlock(found(results)));
+  }
+  const long = found({ long: "the team verified this step. ".repeat(100) });
+  const cut = await promptBlock(long, { maxContextChars: 900 });
+  assert.equal(await promptBlock(long, { earlierContext: cut }), await promptBlock(long));
+});
+
+test("headings in stored text do not split a result", async () => {
+  const doc = (day) => `Intro.\n## Results\nWe found X.\n## Sources\n- thread ${day}\n\n### 2. Create user\n- **Type:** POST\n\n## Related facts\n\n- one`;
+  const earlierContext = await promptBlock(found({ doc: doc("A") }));
+  assert.equal(await promptBlock(found({ doc: doc("A") }), { earlierContext }), "");
+  assert.equal(await promptBlock(found({ doc: doc("B") }), { earlierContext }), await promptBlock(found({ doc: doc("B") })));
 });
 
 test("a session memory whose turn count alone changed is not added again", async () => {
   const session = (turns) => `# OpenClaw session\n\nsession_id: s1\nturn_count: ${turns}\n\n## Turn 1\n\n### User\nThe codeword is heron.`;
   const earlierContext = await promptBlock(answer([session(1)]));
-  assert.equal(await promptBlock(answer([session(2)]), { earlierContext }), "");
+  assert.equal(await promptBlock(answer([session(12)]), { earlierContext }), "");
   assert.match(await promptBlock(answer([`${session(2)}\n\n## Turn 2\n\n### User\nAnd the backup is otter.`]), { earlierContext }), /heron[\s\S]*otter/);
 });
 

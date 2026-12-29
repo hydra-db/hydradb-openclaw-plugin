@@ -74,18 +74,26 @@ function lastAssistantMessage(messages = []) {
 }
 
 /**
- * The recalled text of earlier turns that the model gets again with this prompt. OpenClaw 2026.12.23
+ * The recalled text of earlier turns that the model gets again with `prompt`. OpenClaw 2026.12.23
  * keeps what a plugin adds to a prompt in the session's history, beside the user's own text, until a
- * compaction. 2026.6.35 does not, so there it is "". A retry can have its own prompt as the last
- * message, so only turns with a reply count.
+ * compaction. 2026.6.35 does not, so there it is "".
+ *
+ * OpenClaw can shorten the history after this hook, before it sends the request: when the request
+ * fills 75% to 85% of the context window, and in a session of 150,000 tokens that was idle. So it is
+ * "" as well when the history is not far below that, or when the size of the window is not known.
  */
-function earlierContext(messages) {
+function earlierContext(messages, prompt, contextWindow) {
   if (!Array.isArray(messages)) return ""
-  const replied = messages.slice(0, messages.findLastIndex((m) => m?.role === "assistant") + 1)
-  return replied
-    .flatMap((m) => String(m?.__openclaw?.modelPromptProjection?.text ?? "").match(/<hydradb-context>[\s\S]*?<\/hydradb-context>/g) ?? [])
-    .join("\n")
+  // A retry can have its own prompt as the last message, so only turns with a reply count.
+  const lastReply = messages.findLastIndex((m) => m?.role === "assistant")
+  const texts = messages.slice(0, lastReply + 1).map((m) => m?.__openclaw?.modelPromptProjection?.text ?? JSON.stringify(m?.content ?? ""))
+  const tokens = Math.max(messages[lastReply]?.usage?.totalTokens ?? 0, Buffer.byteLength(texts.join("") + prompt) / BYTES_PER_TOKEN)
+  if (!(tokens < Math.min(contextWindow / 2, 140_000))) return ""
+  return texts.flatMap((text) => text.match(/<hydradb-context>[\s\S]*?<\/hydradb-context>/g) ?? []).join("\n")
 }
+
+// A low estimate, so that the count above is not too small.
+const BYTES_PER_TOKEN = 3
 
 /**
  * OpenClaw plugin entry: registers typed hooks over the shared HydraDB engine.
@@ -121,7 +129,7 @@ export default function hydradb(api) {
     const input = {
       session_id: sessionId,
       prompt,
-      earlier_context: earlierContext(event?.messages),
+      earlier_context: earlierContext(event?.messages, prompt, ctx?.contextTokenBudget),
       ...(ingested ? {} : { ingestion_paused: true }),
     }
     const recalled = parseContext(
