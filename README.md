@@ -9,8 +9,8 @@ The plugin does three things:
 - It saves each completed conversation turn as memory.
 - It syncs the Markdown documents in your workspace into HydraDB.
 
-From version 0.2.0, the plugin also adds two OpenClaw gateway methods. `memory.setCapture` turns
-saving on and off at runtime. `memory.awaitIngestion` waits until HydraDB has finished processing
+The plugin also adds two OpenClaw gateway methods. `memory.setCapture` turns saving on and off at
+runtime. `memory.awaitIngestion` waits until HydraDB has finished processing
 everything the plugin saved. Together they let a script load a conversation into memory, wait for
 it, and then ask questions without saving the questions. Evaluation and benchmark harnesses use
 this sequence.
@@ -198,7 +198,7 @@ The canonical slash commands are `/hydradb-query`, `/hydradb-ingest`, `/hydradb-
 
 ### Control capture and wait for ingestion
 
-From version 0.2.0, a script can control the plugin through the gateway. Call
+A script can control the plugin through the gateway. Call
 `memory.setCapture` to stop saving while you ask questions that must not become memory. Call
 `memory.awaitIngestion` to wait until HydraDB has processed what the plugin saved, so that a
 question asked right after a replay can find it.
@@ -212,8 +212,11 @@ The [Gateway methods](#gateway-methods) section describes both methods in full.
 
 ## Gateway methods
 
-Version 0.2.0 adds two gateway methods. Call them with `openclaw gateway call` or any gateway
-client that has the `operator.write` scope.
+The plugin adds two gateway methods. Call them with `openclaw gateway call` or any gateway client
+that has the `operator.write` scope.
+
+If the gateway answers `unknown method: memory.setCapture`, the installed plugin is an older
+version without these methods. Run `openclaw plugins update hydradb` and restart the gateway.
 
 The setting and the waits belong to one gateway process. Send the agent turns through that same
 gateway. Turns that `openclaw agent --local` runs in its own process do not see the setting.
@@ -222,8 +225,8 @@ gateway. Turns that `openclaw agent --local` runs in its own process do not see 
 
 `memory.setCapture` turns capture on or off for the running gateway.
 
-- Params: `{ "enabled": boolean }`. Any other shape returns `INVALID_REQUEST` with a message that
-  shows the expected shape.
+- Params: `{ "enabled": boolean }`. The method ignores unknown keys. If `enabled` is missing or is
+  not a boolean, the method returns `INVALID_REQUEST` with a message that shows the expected shape.
 - Reply: `{ "ok": true, "enabled": <new value>, "previous": <old value> }`.
 
 Capture is on by default. A gateway restart turns it on again. Calling the method twice with the
