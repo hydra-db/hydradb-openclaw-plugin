@@ -864,14 +864,14 @@ function hasStartOf(turn, chunk) {
 
 /**
  * Which of `verdicts` HydraDB has with their newest text: those whose last turn a search finds.
- * One it does not find for 3 rounds is unsent again, and so is one with an error. One whose search
- * failed is looked for again in the next round.
+ * One it does not find for 3 rounds is unsent again, and so is one with its first error; a second
+ * error counts. One whose search failed is looked for again in the next round.
  */
 async function checkNewest({ dataDir, configResult }, verdicts, entries, { deadline, poll_ms: pollMs }) {
-  const found = [];
+  const found = verdicts.filter((verdict) => verdict.result === "failed" && entries.get(verdict.id).hadError);
   const missing = [];
   const finished = verdicts.filter((verdict) => verdict.result === "completed");
-  const failed = verdicts.filter((verdict) => verdict.result === "failed").map((verdict) => entries.get(verdict.id));
+  const failed = verdicts.filter((verdict) => verdict.result === "failed" && !found.includes(verdict)).map((verdict) => entries.get(verdict.id));
   const client = createClient(configResult, dataDir);
   for (let at = 0; at < finished.length && Date.now() < deadline; at += SEARCHES_AT_ONCE) {
     const timeoutMs = Math.max(1000, Math.min(configResult.config.requestTimeoutMs, deadline - Date.now()));
@@ -890,9 +890,9 @@ async function checkNewest({ dataDir, configResult }, verdicts, entries, { deadl
     };
     await Promise.all(finished.slice(at, at + SEARCHES_AT_ONCE).map(search));
   }
-  for (const [lost, graceMs] of [[missing, 3 * pollMs], [failed, 0]]) {
+  for (const [lost, options] of [[missing, { graceMs: 3 * pollMs }], [failed, { hadError: true }]]) {
     // When the ledger is busy, the next round tries again.
-    if (lost.length) await markMissing(dataDir, ingestScope(configResult.config), lost, graceMs).catch(() => {});
+    if (lost.length) await markMissing(dataDir, ingestScope(configResult.config), lost, options).catch(() => {});
   }
   return found;
 }

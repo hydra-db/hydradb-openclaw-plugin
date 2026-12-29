@@ -905,6 +905,21 @@ describe("a save that HydraDB dropped", { concurrency: 8 }, () => {
     })
   );
 
+  test("an extra save after an error is looked for as well, as an older save can still be in processing", () =>
+    withGateway("droppedaftererror", async (gw) => {
+      gw.sim.setProcessing(Infinity, { isDropping: true });
+      gw.sim.setStatus(() => (gw.sent().length === 2 ? { indexing_status: "errored", error_code: "E7001", error_message: "Please try again." } : {}));
+      await talk(gw, "freeze", "ledger");
+      const wait = gw.wait(15000);
+      await until(() => gw.sent().length === 3, "the memory is saved again");
+      gw.sim.setProcessing(300, { isDropping: true });
+      gw.sim.finishProcessing();
+      assert.deepEqual(counts(await wait), ["completed", 0, 1, 0]);
+      assert.ok(finds(gw, PART_1, R("ledger")), "the last turn is not in search");
+      assert.equal(gw.sent().length, 4);
+    })
+  );
+
   test("a turn after the extra save is checked as well", () =>
     withGateway("droppedagain", async (gw) => {
       await talkDropped(gw, "freeze", "ledger");
