@@ -15,7 +15,7 @@ import {
   DEFAULT_MEMORY_CAPTURE_INSTRUCTIONS,
   HydraClient
 } from "./lib/hydra-client.mjs";
-import { redactSecrets, wasRedacted } from "./lib/sanitize.mjs";
+import { extractVisibleText, redactSecrets, wasRedacted } from "./lib/sanitize.mjs";
 import {
   addPendingSyncPaths,
   forgetPendingIngest,
@@ -154,37 +154,6 @@ async function readStdinJson() {
 
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   return raw ? JSON.parse(raw) : {};
-}
-
-function extractVisibleText(value) {
-  if (typeof value === "string") {
-    return value.trim();
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((entry) => extractVisibleText(entry)).filter(Boolean).join("\n\n").trim();
-  }
-
-  if (value && typeof value === "object") {
-    if (typeof value.text === "string" && (!value.type || value.type === "text")) {
-      return value.text.trim();
-    }
-    if (Array.isArray(value.content)) {
-      return extractVisibleText(value.content);
-    }
-    if (typeof value.content === "string") {
-      return value.content.trim();
-    }
-    if (Array.isArray(value.parts)) {
-      return extractVisibleText(value.parts);
-    }
-    if (value.message) {
-      return extractVisibleText(value.message);
-    }
-    return "";
-  }
-
-  return "";
 }
 
 function digest(value) {

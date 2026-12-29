@@ -8,6 +8,8 @@
 // list what is not finished, poll its status, send what is not accepted yet, and forget what a
 // caller was told.
 
+import { extractVisibleText } from "./sanitize.mjs";
+
 const DEFAULT_TIMEOUT_MS = 600000;
 // Timers take at most 2^31-1 ms; a day is the longest wait.
 const MAX_TIMEOUT_MS = 86400000;
@@ -27,6 +29,10 @@ const ANSWER_MARGIN_MS = 1500;
 // most an hour, and its prompt is kept for longer than a host lets a turn run.
 const TURN_WAIT_MS = 60 * 60 * 1000;
 const TURN_KEEP_MS = 48 * 60 * 60 * 1000;
+// How long after an attempt without an answer the same run id still means a retry: the host can
+// compact the session first. Not for longer, as OpenClaw 2026.6.35 uses a session's id as the run
+// id of every scheduled job in it.
+const RETRY_MS = 10 * 60 * 1000;
 const SAVES_AT_ONCE = 6;
 const MAX_FAILED_TURNS = 50;
 // A sync HydraDB answers but does not complete, for example over an unreadable file.
@@ -54,7 +60,8 @@ export const turnLane = (sessionId) => `turn:${sessionId}`;
  */
 export function createIngestion({ engine }) {
   let paused = false;
-  // The turns that have not ended, by run id: { sessionId, prompt, ingested, startedAt, waitUntil }.
+  // The turns that have no answer yet, by run id:
+  // { sessionId, prompt, ingested, startedAt, waitUntil, retryUntil }.
   const openTurns = new Map();
   // The saves and syncs in the background, and those that failed: { sessionId, failure, done, begin }.
   const runs = new Set();
@@ -237,7 +244,9 @@ export function createIngestion({ engine }) {
       const ended = work.turns.flatMap((turn) => turn.save ?? []);
       ended.forEach((save) => saves.add(save));
       await Promise.all([...work.saves, ...ended].map((run) => finishRun(run, call)));
-      addItems(((await listAgain()) ?? atStart).filter((item) => item.session === session));
+      const listed = await listAgain();
+      if (!listed) call.unlisted.add(session);
+      addItems((listed ?? atStart).filter((item) => item.session === session));
       call.adding -= 1;
     };
     addItems(atStart.filter((item) => !busy.has(item.session) && item.since <= started && !items.has(item.id)));
@@ -246,7 +255,7 @@ export function createIngestion({ engine }) {
   }
 
   /** What the call knows now, as awaitCompletion() returns it. */
-  function report({ started, items, turns, saves }) {
+  function report({ started, items, turns, saves, unlisted }) {
     const settled = [...items.values()].filter((item) => item.result);
     const open = [...items.values()].filter((item) => !item.result);
     const errors = settled.filter((item) => item.result === "failed").map(({ id, code, message }) => ({ id, code, message }));
@@ -259,7 +268,12 @@ export function createIngestion({ engine }) {
     const saving = new Set([...saves].filter((run) => !run.ended).map((run) => run.sessionId));
     for (const session of saving) if (open.some((item) => item.session === session)) unsaved -= 1;
     const openTurns = turns.filter(isOpen).length;
-    const pending = open.length + unsaved + openTurns;
+    // The engine did not say in time what these sessions saved. Each is pending, once.
+    const isCounted = (session) =>
+      [...open.map((item) => item.session), ...turns.filter(isOpen).map((turn) => turn.sessionId)].includes(session) ||
+      [...saves].some((run) => run.sessionId === session && !run.failure?.final && (!run.ended || run.failure));
+    const unknown = [...unlisted].filter((session) => !isCounted(session)).length;
+    const pending = open.length + unsaved + openTurns + unknown;
 
     const status = pending ? "timeout" : errors.length ? "failed" : "completed";
     const problem = [...open.map((item) => item.save?.problem), ...[...saves].map((run) => run.failure?.message)].find(Boolean);
@@ -298,7 +312,8 @@ export function createIngestion({ engine }) {
     }
     if (!settled.length) return;
     const items = settled.map(({ id, seenAt }) => ({ id, seenAt }));
-    forgetting = step({ op: "forget", items }, { env }).catch(() => {});
+    const earlier = forgetting;
+    forgetting = step({ op: "forget", items }, { env }).catch(() => {}).then(() => earlier);
   }
 
   return {
@@ -332,22 +347,25 @@ export function createIngestion({ engine }) {
     startTurn({ sessionId, runId, prompt }) {
       const now = Date.now();
       const same = runId == null ? undefined : openTurns.get(runId);
-      if (same) {
-        // The host builds the prompt of a run again when it retries the run.
-        same.prompt = prompt;
+      // A host tries a run again under its run id, and can then send an instruction of its own as
+      // the prompt. It is still the same turn, with the prompt and the setting it started with.
+      if (same && now < same.retryUntil) {
+        same.waitUntil = same.retryUntil = now + TURN_WAIT_MS;
         return same.ingested;
       }
       for (const [key, turn] of openTurns) {
         if (now - turn.startedAt > TURN_KEEP_MS) openTurns.delete(key);
         else if (turn.sessionId === sessionId) turn.waitUntil = Math.min(turn.waitUntil, now + TURN_GRACE_MS);
       }
-      const turn = { sessionId, prompt, ingested: !paused, startedAt: now, waitUntil: now + TURN_WAIT_MS };
+      const until = now + TURN_WAIT_MS;
+      const turn = { sessionId, prompt, ingested: !paused, startedAt: now, waitUntil: until, retryUntil: until };
       openTurns.set(runId ?? sessionId, turn);
       return turn.ingested;
     },
 
     /**
-     * Record that a turn ended, and save it in the background when it is ingested.
+     * Record that a turn ended, and save it in the background when it is ingested. Without an
+     * answer in `reply`, only an attempt ended: the turn is waited for TURN_GRACE_MS longer.
      * @param {{ sessionId: string, runId?: string, reply: unknown, env?: NodeJS.ProcessEnv }} end
      *   `reply` is the assistant's message; null for a turn that failed, of which nothing is saved
      */
@@ -355,8 +373,13 @@ export function createIngestion({ engine }) {
       const key = openTurns.has(runId) ? runId : sessionId;
       // A turn whose start was not recorded here has its prompt in the engine's own state, if any.
       const turn = openTurns.get(key) ?? { ingested: true };
-      openTurns.delete(key);
-      turn.ended = true;
+      if (key === runId && !extractVisibleText(reply)) {
+        turn.waitUntil = Math.min(turn.waitUntil, Date.now() + TURN_GRACE_MS);
+        turn.retryUntil = Date.now() + RETRY_MS;
+      } else {
+        openTurns.delete(key);
+        turn.ended = true;
+      }
       if (!turn.ingested) return;
       const input = JSON.stringify({ session_id: sessionId, turn_prompt: turn.prompt, last_assistant_message: reply });
       turn.save = startRun({
@@ -405,11 +428,13 @@ export function createIngestion({ engine }) {
         isOver: () => call.closed || Date.now() >= deadline || isCallerGone(),
         turns: [...openTurns.values()].filter((turn) => turn.ingested && isOpen(turn)),
         saves: new Set(runs),
-        items: new Map()
+        items: new Map(),
+        unlisted: new Set()
       };
-      await within(forgetting, deadline - started);
+      // From here on, a call that answers passes its results on to this one.
       calls.add(call);
       try {
+        await within(forgetting, deadline - started);
         await complete(call);
         const result = report(call);
         if (!isCallerGone()) useUp(call, env);

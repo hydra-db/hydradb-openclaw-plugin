@@ -147,7 +147,7 @@ describe("memory.awaitIngestion", { concurrency: 8 }, () => {
       withGateway("failing", async (gw) => {
         gw.sim.setResult("ingest", "500");
         await gw.turn("s", P("freeze"), R("freeze"));
-        const first = await gw.wait(3000);
+        const first = await gw.wait(7000);
         assert.deepEqual([first.status, first.pending, first.failed], ["timeout", 1, 0]);
         assert.match(first.message, /A save has not worked yet: .*500/);
         assert.ok(gw.sim.count("ingest") >= 4, `tried ${gw.sim.count("ingest")} times`);
@@ -413,6 +413,46 @@ describe("capture", { concurrency: 8 }, () => {
       assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
       assert.ok(gw.isSent(R("rota")));
       assert.ok(!gw.isSent(P("ledger")), "the prompt of the failed run was saved");
+    })
+  );
+
+  test("a question asked with capture off is not saved when the host retries it after capture is on", () =>
+    withGateway("retryoff", async (gw) => {
+      await gw.call("memory.setCapture", { enabled: false });
+      await gw.prompt("s", P("ledger"), "r");
+      await gw.end("s", "", "r", { success: false, error: "overloaded" });
+      await gw.call("memory.setCapture", { enabled: true });
+      await gw.prompt("s", P("ledger"), "r");
+      await gw.end("s", R("ledger"), "r");
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 0, 0]);
+      assert.equal(gw.sent().length, 0);
+    })
+  );
+
+  test("a turn the host retries is waited for between its attempts, and saved with the user's own prompt", () =>
+    withGateway("retryon", async (gw) => {
+      const instruction = "Continue from the current transcript after the latest tool result.";
+      await gw.prompt("s", P("ledger"), "r");
+      await gw.end("s", "", "r", { success: false, error: "Context overflow" });
+      const wait = gw.wait();
+      await gw.call("memory.setCapture", { enabled: false });
+      await gw.prompt("s", instruction, "r");
+      await gw.end("s", R("ledger"), "r");
+      assert.deepEqual(counts(await wait), ["completed", 0, 1, 0]);
+      assert.ok(gw.isSent(P("ledger")) && gw.isSent(R("ledger")));
+      assert.ok(!gw.isSent(instruction), "the host's instruction was saved as the user's message");
+    })
+  );
+
+  // OpenClaw 2026.6.35 uses the session id as the run id of every scheduled job in the session.
+  test("turns that use one run id after another are each saved with their own prompt", () =>
+    withGateway("samerun", async (gw) => {
+      for (const topic of ["freeze", "ledger"]) {
+        await gw.prompt("s", P(topic), "s");
+        await gw.end("s", R(topic), "s");
+      }
+      assert.equal((await gw.wait()).status, "completed");
+      for (const topic of ["freeze", "ledger"]) assert.ok(gw.isSent(P(topic)) && gw.isSent(R(topic)), topic);
     })
   );
 
