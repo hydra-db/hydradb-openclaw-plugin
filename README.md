@@ -227,6 +227,17 @@ The [Gateway methods](#gateway-methods) section describes both methods in full.
 The plugin adds two gateway methods. Call them with `openclaw gateway call` or any gateway client
 that has the `operator.write` scope.
 
+Each method runs a function of the plugin's `hydradb.ingestion` layer, which is in
+`scripts/lib/ingestion.mjs`:
+
+- `memory.setCapture` with `{"enabled": false}` runs `hydradb.ingestion.pause()`.
+- `memory.setCapture` with `{"enabled": true}` runs `hydradb.ingestion.resume()`.
+- `memory.awaitIngestion` runs `hydradb.ingestion.awaitCompletion()`.
+
+A script that already calls the two `memory.*` methods needs no change. The `hydradb.ingestion`
+functions are internal. They are not gateway methods, so the gateway answers `unknown method` if a
+script calls them by name.
+
 If the gateway answers `unknown method: memory.setCapture`, it did not load the plugin, or it
 loaded an older version without these methods. First check that
 `plugins.entries.hydradb.hooks.allowConversationAccess` is `true`, as described in
@@ -349,7 +360,7 @@ not saved.
 #### Step 1: Turn saving on
 
 Saving is on when the gateway starts. Run this command anyway, because saving may still be off from
-an earlier run.
+an earlier run. The call runs `hydradb.ingestion.resume()`.
 
 ```bash
 openclaw gateway call memory.setCapture --params '{"enabled": true}' --json
@@ -371,6 +382,8 @@ Recall searches all sessions in the database.
 
 #### Step 3: Wait until the conversation is ready
 
+This call runs `hydradb.ingestion.awaitCompletion()`.
+
 ```bash
 openclaw gateway call memory.awaitIngestion --params '{"timeoutMs": 600000}' --timeout 630000 --json
 ```
@@ -380,7 +393,7 @@ working. Run the same command again to keep waiting.
 
 #### Step 4: Turn saving off
 
-From here on, the plugin does not save your messages.
+This call runs `hydradb.ingestion.pause()`. From here on, the plugin does not save your messages.
 
 ```bash
 openclaw gateway call memory.setCapture --params '{"enabled": false}' --json
