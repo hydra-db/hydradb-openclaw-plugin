@@ -218,8 +218,9 @@ that has the `operator.write` scope.
 If the gateway answers `unknown method: memory.setCapture`, the installed plugin is an older
 version without these methods. Run `openclaw plugins update hydradb` and restart the gateway.
 
-The setting and the waits belong to one gateway process. Send the agent turns through that same
-gateway. Turns that `openclaw agent --local` runs in its own process do not see the setting.
+The setting belongs to one gateway process. Send the agent turns through that same gateway. A turn
+that `openclaw agent --local` runs in its own process does not see the setting, and
+`memory.awaitIngestion` does not wait for its reply.
 
 ### `memory.setCapture`
 
@@ -261,24 +262,31 @@ The method does these steps within one time limit:
    If a reply does not arrive within about 10 seconds, the method counts that turn as failed. The
    usual cause is a missing `plugins.entries.hydradb.hooks.allowConversationAccess: true`.
 2. It waits for the background saves that started before the call.
-3. It retries saves that failed earlier and are still queued.
+3. It retries conversation saves that failed earlier and are still queued, for the sessions that
+   had a turn in this gateway process. A workspace file that failed to sync is not retried here
+   and is not counted. The next workspace sync sends it again.
 4. It checks the processing status of each saved item in HydraDB every second. An item is done
    only when its status is `completed`.
 
-The reply is always a successful call when the params are valid and the plugin is configured.
-Read `status` to learn the result:
+When the params are valid, the plugin is configured, and HydraDB accepts the key, the call itself
+always succeeds. Read `status` to learn the result:
 
 - `completed` means everything is processed. `ok` is `true`, `pending` is `0`, and `message` is
   `"Ingestion successful"`. A call with nothing to wait for also returns `completed`.
 - `failed` means nothing is pending, but at least one item failed or could not be saved. `errors`
   lists each one as `{ "id", "code", "message" }`.
 - `timeout` means the time limit passed first. `pending` counts the items left. The next call
-  waits for them again.
+  waits for them again, also after a gateway restart.
 
 A call returns an error with code `UNAVAILABLE` when the plugin has no API key or database, or
-when HydraDB rejects the key with 401 or 403. Each call reports an item once. Items that an
-earlier call reported as `completed` or failed are not in the next reply. You can run several
-calls at the same time.
+when HydraDB answers the status check with 401 or 403. If HydraDB already rejected the key when
+the plugin saved a turn, the reply has the status `failed`, and `errors` contains the HydraDB
+error.
+
+An item that HydraDB finished, successfully or with an error, is reported once and is not in the
+next reply. A conversation save that failed stays queued. The next call retries it, and reports it
+again if it still fails. You can run several calls at the same time. Each finished item is then
+counted in only one of the replies.
 
 `openclaw gateway call` stops waiting after 10 seconds by default. Set `--timeout` longer than
 `timeoutMs`, or the command stops before the method replies.
@@ -354,8 +362,8 @@ This section is for contributors to the plugin.
 - `openclaw.plugin.json` is the OpenClaw manifest: the plugin id, the config schema, UI hints, and
   the skill directories.
 - `index.js` is the runtime module. `package.json` declares it in `openclaw.extensions`. OpenClaw
-  calls its default export with the plugin `api`, and it registers the hooks over the shared
-  engine.
+  calls its default export with the plugin `api`, and it registers the hooks and the gateway
+  methods over the shared engine.
 - `scripts/plugin.mjs` is the shared engine, the same one the HydraDB Claude Code, Codex, and Grok
   plugins use. Everything under `scripts/`, the config, the API docs, and the conformance vectors
   are shared with those plugins as they are.
