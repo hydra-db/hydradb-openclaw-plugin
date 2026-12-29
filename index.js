@@ -75,7 +75,8 @@ function lastAssistantMessage(messages = []) {
  * - agent_end: capture the completed turn.
  * - session_start: sync workspace docs into HydraDB.
  * - gateway_stop: a gateway that restarts in this process ingests again.
- * - gateway methods memory.setCapture and memory.awaitIngestion, on a host that has them.
+ * - gateway methods hydradb.ingestion.pause, .resume and .awaitCompletion, on a host that has them.
+ *   memory.setCapture and memory.awaitIngestion run the same functions, for scripts that call those.
  *
  * Credentials resolve from plugin config or the HYDRADB_* / HYDRA_OPENCLAW_* env.
  */
@@ -83,10 +84,13 @@ export default function hydradb(api) {
   const config = (api && (api.config || (typeof api.getConfig === "function" && api.getConfig()))) || {}
 
   if (typeof api.registerGatewayMethod === "function") {
-    api.registerGatewayMethod("memory.setCapture", setCapture, { scope: "operator.write" })
-    api.registerGatewayMethod("memory.awaitIngestion", (request) => awaitIngestion(request, config), {
-      scope: "operator.write",
-    })
+    const register = (name, handler) =>
+      api.registerGatewayMethod(name, (request) => handler(request, { name, config }), { scope: "operator.write" })
+    register("hydradb.ingestion.pause", pause)
+    register("hydradb.ingestion.resume", resume)
+    register("hydradb.ingestion.awaitCompletion", awaitCompletion)
+    register("memory.setCapture", setCapture)
+    register("memory.awaitIngestion", awaitCompletion)
   }
 
   api.on("before_prompt_build", async (event, ctx) => {
@@ -136,6 +140,16 @@ export default function hydradb(api) {
 
 const INVALID_REQUEST = "INVALID_REQUEST"
 
+function pause({ respond }) {
+  ingestion.pause()
+  respond(true, { ok: true, paused: true })
+}
+
+function resume({ respond }) {
+  ingestion.resume()
+  respond(true, { ok: true, paused: false })
+}
+
 function setCapture({ params, respond }) {
   if (typeof params?.enabled !== "boolean") {
     respond(false, undefined, {
@@ -150,13 +164,13 @@ function setCapture({ params, respond }) {
   respond(true, { ok: true, enabled: params.enabled, previous })
 }
 
-async function awaitIngestion({ params, respond, client }, config) {
+async function awaitCompletion({ params, respond, client }, { name, config }) {
   const timeoutMs = params?.timeoutMs
   const isObjectOrAbsent = params == null || (typeof params === "object" && !Array.isArray(params))
   if (!isObjectOrAbsent || (timeoutMs !== undefined && !(Number.isInteger(timeoutMs) && timeoutMs > 0))) {
     respond(false, undefined, {
       code: INVALID_REQUEST,
-      message: 'memory.awaitIngestion expects {} or { "timeoutMs": <positive integer> }',
+      message: `${name} expects {} or { "timeoutMs": <positive integer> }`,
     })
     return
   }
@@ -170,6 +184,6 @@ async function awaitIngestion({ params, respond, client }, config) {
     respond(false, undefined, { code: "UNAVAILABLE", message })
     return
   }
-  const hint = status === "timeout" ? " Call memory.awaitIngestion again to keep waiting." : ""
+  const hint = status === "timeout" ? ` Call ${name} again to keep waiting.` : ""
   respond(true, { ok: status === "completed", status, message: message + hint, ...counts })
 }
