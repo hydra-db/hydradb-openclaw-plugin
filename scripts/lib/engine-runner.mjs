@@ -37,45 +37,51 @@ export async function whenIdle() {
 }
 
 /**
- * Start one engine run and resolve with its stdout ("" when it was stopped or failed to start).
+ * @typedef {object} EngineResult
+ * @property {number | null} code the exit code; null when the run was stopped or failed to start
+ * @property {boolean} timedOut whether the time limit stopped it
+ * @property {string} stdout "" when it was stopped or failed to start
+ */
+
+/**
+ * Start one engine run and resolve with an EngineResult when it has ended.
  * Each run gets its own process group: the time limit stops the runner and everything it
  * started, and a Ctrl-C in the host's terminal does not stop a capture halfway. The host process
  * stays up until its runs end, so a one-shot host run does not exit before its last turn is saved.
  */
-function spawnEngine(runner, subcommand, stdin, env, timeoutMs, background) {
+function spawnEngine(runner, subcommand, stdin, env, timeoutMs) {
   return new Promise((resolve) => {
+    const failed = { code: null, timedOut: false, stdout: "" };
     let child;
     try {
-      child = spawn("bash", [runner, subcommand], {
+      child = spawn("bash", [typeof runner === "function" ? runner() : runner, subcommand], {
         env,
         detached: true,
-        stdio: ["pipe", background ? "ignore" : "pipe", "ignore"]
+        stdio: ["pipe", "pipe", "ignore"]
       });
     } catch {
-      resolve("");
+      resolve(failed);
       return;
     }
     const out = [];
-    let stopped = false;
     const timer = setTimeout(() => {
-      stopped = true;
       try {
         // The negative pid stops the whole group: bash and the node process it started.
         process.kill(-child.pid, "SIGKILL");
       } catch {
         // already gone
       }
-      resolve("");
+      resolve({ ...failed, timedOut: true });
     }, timeoutMs);
     timer.unref();
-    child.stdout?.on("data", (chunk) => out.push(chunk));
+    child.stdout.on("data", (chunk) => out.push(chunk));
     child.on("error", () => {
       clearTimeout(timer);
-      resolve("");
+      resolve(failed);
     });
-    child.on("close", () => {
+    child.on("close", (code) => {
       clearTimeout(timer);
-      resolve(stopped ? "" : Buffer.concat(out).toString("utf8"));
+      resolve({ code, timedOut: false, stdout: Buffer.concat(out).toString("utf8") });
     });
     child.stdin.on("error", () => {});
     child.stdin.end(stdin ?? "");
@@ -84,7 +90,8 @@ function spawnEngine(runner, subcommand, stdin, env, timeoutMs, background) {
 
 /**
  * @param {object} [options]
- * @param {string} [options.runner] the engine runner script (default scripts/run-plugin.sh)
+ * @param {string | (() => string | undefined)} [options.runner] the engine runner script (default
+ *   scripts/run-plugin.sh), or a function that is asked for it when a run starts
  * @param {() => NodeJS.ProcessEnv} [options.env] the environment for each run, read when it starts
  * @param {number} [options.recallTimeoutMs] how long run() waits before it stops the engine
  * @param {number} [options.backgroundTimeoutMs] how long a start() run may take
@@ -130,12 +137,13 @@ export function createEngineRunner({
     run(subcommand, stdin, { lane, env: runEnv, late } = {}) {
       const deadline = Date.now() + recallTimeoutMs;
       const runEnvironment = runEnv ?? env();
-      const queued = enqueue(lane, () => {
+      const queued = enqueue(lane, async () => {
         const remaining = deadline - Date.now();
         if (remaining > 0) {
-          return spawnEngine(runner, subcommand, stdin, runEnvironment, remaining, false);
+          return (await spawnEngine(runner, subcommand, stdin, runEnvironment, remaining)).stdout;
         }
-        return late ? spawnEngine(runner, subcommand, stdin, { ...runEnvironment, ...late }, backgroundTimeoutMs, true) : Promise.resolve("");
+        if (late) await spawnEngine(runner, subcommand, stdin, { ...runEnvironment, ...late }, backgroundTimeoutMs);
+        return "";
       });
       let timer;
       const timeUp = new Promise((resolve) => {
@@ -151,10 +159,12 @@ export function createEngineRunner({
      * @param {string} subcommand the engine subcommand, for example stop
      * @param {string} stdin the hook JSON for the engine
      * @param {{ lane?: string, env?: NodeJS.ProcessEnv }} [options]
+     * @returns {Promise<EngineResult>} the result, for a caller that wants to know when the run
+     *   has ended and how
      */
     start(subcommand, stdin, { lane, env: runEnv } = {}) {
       const runEnvironment = runEnv ?? env();
-      enqueue(lane, () => spawnEngine(runner, subcommand, stdin, runEnvironment, backgroundTimeoutMs, true));
+      return enqueue(lane, () => spawnEngine(runner, subcommand, stdin, runEnvironment, backgroundTimeoutMs));
     }
   };
 }

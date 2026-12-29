@@ -29,10 +29,12 @@ const MAX_RETRIES = 0;
 
 // A plain Error type so nothing downstream has to know about SDK exception
 // classes (CONTRACT §2 rule 4).
+// `status` is the HTTP status when the API answered with one.
 export class HydraWrapperError extends Error {
-  constructor(message) {
+  constructor(message, status) {
     super(message);
     this.name = "HydraWrapperError";
+    this.status = status;
   }
 }
 
@@ -101,7 +103,7 @@ function translateError(error, label, timeoutMs) {
   if (error instanceof HydraDBError) {
     const status = error.statusCode != null ? ` with ${error.statusCode}` : "";
     const body = coerceBody(error.body);
-    return new HydraWrapperError(redactSecrets(`${label} failed${status}${body ? `: ${body}` : ""}`));
+    return new HydraWrapperError(redactSecrets(`${label} failed${status}${body ? `: ${body}` : ""}`), error.statusCode ?? undefined);
   }
   const message = error instanceof Error ? error.message : String(error);
   return new HydraWrapperError(redactSecrets(`${label} failed: ${message}`));

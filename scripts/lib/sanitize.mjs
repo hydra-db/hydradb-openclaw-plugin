@@ -454,6 +454,38 @@ export function registerSecret(value) {
   }
 }
 
+/** The text a user sees of a message in any of the shapes hosts use, or "". */
+export function extractVisibleText(value) {
+  if (typeof value === "string") {
+    return value.trim();
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((entry) => extractVisibleText(entry)).filter(Boolean).join("\n\n").trim();
+  }
+
+  if (value && typeof value === "object") {
+    if (typeof value.text === "string" && (!value.type || value.type === "text")) {
+      return value.text.trim();
+    }
+    if (Array.isArray(value.content)) {
+      return extractVisibleText(value.content);
+    }
+    if (typeof value.content === "string") {
+      return value.content.trim();
+    }
+    if (Array.isArray(value.parts)) {
+      return extractVisibleText(value.parts);
+    }
+    if (value.message) {
+      return extractVisibleText(value.message);
+    }
+    return "";
+  }
+
+  return "";
+}
+
 export function normalizeText(text) {
   return String(text || "").replace(/\r\n/g, "\n");
 }

@@ -636,6 +636,51 @@ if (HOST.adapter) {
   });
 }
 
+// The evaluation-harness flow: ingest a conversation, stop saving, wait until HydraDB has
+// finished it, then ask. hydradb.ingestion.awaitCompletion starts the engine's ingestion steps.
+if (HOST.adapter?.kind === "openclaw") {
+  scenario("gateway.await_ingestion", { covers: ["cmd:ingestion", "hook:gateway_stop"] }, async () => {
+    const sb = await createSandbox("gateway", { HYDRADB_API_KEY: API_KEY, HYDRADB_DATABASE: seed.database, HYDRADB_COLLECTION: "", HYDRADB_BASE_URL: BASE_URL });
+    seed.sandboxes.gateway = sb;
+    const sessionId = `${SESSION_ID}-gw`;
+    const question = `Question ${token("gq")} asked while capture was off: which team owns the ledger?`;
+    const answer = `Answer ${token("ga")} given while capture was off: the platform team owns it.`;
+    const prompt = `What did we settle about the ${token("gw")} release freeze?`;
+    const reply = `The ${token("gw")} release freeze starts Friday 18:00 UTC and lifts Monday 08:00 UTC.`;
+    const gateway = (method, params) => ({ fire: "gateway", data: { method, params } });
+    const fire = (name, text, said) => ({ fire: name, data: { sessionId, prompt: text, reply: said } });
+    const run = await runAdapter(sb, [
+      gateway("hydradb.ingestion.pause", {}),
+      fire("before_prompt_build", question),
+      gateway("hydradb.ingestion.resume", {}),
+      fire("agent_end", question, answer),
+      fire("before_prompt_build", prompt),
+      gateway("hydradb.ingestion.pause", {}),
+      fire("agent_end", prompt, reply),
+      gateway("hydradb.ingestion.awaitCompletion", { timeoutMs: INDEX_BUDGET_MS }),
+      gateway("hydradb.ingestion.awaitCompletion", {}),
+      { fire: "gateway_stop", data: {} },
+      // Only this reply says whether saving was on before the call.
+      gateway("memory.setCapture", { enabled: true })
+    ], { timeoutMs: INDEX_BUDGET_MS + 60000 });
+    assertNoKey(run);
+    for (const step of run.output.steps) assert.ok(!step.error, `${step.fire} threw: ${step.error}`);
+    const [waited, again, restarted] = run.output.steps.filter((step) => step.fire === "gateway").slice(-3).map((step) => step.result);
+    assert.equal(waited.ok, true, JSON.stringify(waited.error));
+    assert.deepEqual([waited.payload.status, waited.payload.pending, waited.payload.failed], ["completed", 0, 0], waited.payload.message);
+    assert.ok(waited.payload.completed >= 1, "nothing was waited for");
+    assert.deepEqual([again.payload.status, again.payload.completed], ["completed", 0], "a finished id was reported again");
+    assert.equal(restarted.payload.previous, true, "capture stayed off after the gateway stopped");
+
+    const id = `claude-session:${sessionId}:memory`;
+    const statuses = await api.sourceStatuses(seed.database, [id]);
+    assert.equal(statuses[id]?.indexing_status, "completed", `${id} is ${statuses[id]?.indexing_status} after awaitCompletion answered completed`);
+    const content = (await api.inspect(seed.database, id)).body?.data?.content || "";
+    assert.ok(content.includes(reply), "the turn before capture went off is not stored");
+    assert.ok(!content.includes(question) && !content.includes(answer), "the turn asked with capture off is stored");
+  });
+}
+
 test("surface.completeness", { skip: LIVE ? false : "HYDRADB_E2E is not 1" }, () => {
   const { missing, stale } = coverageGaps(covered, EXCLUDED);
   const status = missing.length || stale.length ? "fail" : "pass";

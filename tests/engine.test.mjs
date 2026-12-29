@@ -19,7 +19,8 @@ const PLUGIN = path.join(ROOT, "scripts", "plugin.mjs");
 // A developer shell configured for HydraDB must not reach these tests.
 const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^HYDRA(DB)?_/.test(name)));
 
-const tempDir = (label) => fs.mkdtempSync(path.join(os.tmpdir(), `hydradb-engine-${label}-`));
+// A hook sees the real path of its folder. On macOS the default temporary folder is a symlink.
+const tempDir = (label) => fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), `hydradb-engine-${label}-`));
 
 /** A localhost port with nothing listening on it. */
 async function closedPort() {
@@ -223,6 +224,25 @@ test("background runs with no lane start at once", async () => {
   runner.start("post-tool-use", "b.md");
   await whenIdle();
   assert.ok(Date.now() - started < 1100, `two 0.6 s runs took ${Date.now() - started} ms`);
+});
+
+test("start() resolves when its run has ended, with how it ended", async () => {
+  const { createEngineRunner } = await runnerModule();
+  const fake = fakeRunner();
+  const runner = createEngineRunner({ runner: fake.script, env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "0.4" }), backgroundTimeoutMs: 5000 });
+  let isLaterDone = false;
+  const first = runner.start("stop", "before", { lane: "turn:e" });
+  const later = runner.start("stop", "after", { lane: "turn:e" }).then(() => (isLaterDone = true));
+  const { stdout, ...ended } = await first;
+  assert.deepEqual(ended, { code: 0, timedOut: false });
+  assert.match(stdout, /ctx for before/);
+  assert.equal(isLaterDone, false, "the runs of one lane ended together");
+  await later;
+
+  const failing = createEngineRunner({ runner: path.join(tempDir("no-runner"), "missing.sh"), env: () => CLEAN_ENV });
+  assert.notEqual((await failing.start("stop", "x")).code, 0);
+  const slow = createEngineRunner({ runner: fake.script, env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "5" }), backgroundTimeoutMs: 200 });
+  assert.deepEqual(await slow.start("stop", "stopped"), { code: null, timedOut: true, stdout: "" });
 });
 
 // ---- parallel sessions -------------------------------------------------------------------

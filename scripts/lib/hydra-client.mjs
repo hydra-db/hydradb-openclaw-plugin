@@ -468,11 +468,16 @@ export class HydraClient {
     baseUrl = DEFAULT_API_BASE,
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     writeTimeoutMs = DEFAULT_WRITE_TIMEOUT_MS,
+    // Called with the ids of every ingest the API accepted, and of every confirmed delete.
+    onAccepted,
+    onDeleted,
     // Test seams only (never set in production): inject a capturing fetch or a
     // spy SDK client so wire-level tests need no network. Forwarded verbatim.
     fetch: fetchImpl,
     sdkClient
   } = {}) {
+    this.onAccepted = onAccepted;
+    this.onDeleted = onDeleted;
     // Kept as public fields: plugin code duck-types tenantId/subTenantId
     // (workspace-sync.mjs) and other call sites read them directly.
     this.tenantId = tenantId;
@@ -538,7 +543,7 @@ export class HydraClient {
       },
       { timeoutMs: options.timeoutMs ?? this.writeTimeoutMs }
     );
-    return { ...classifyIngestion(requestedIds, data), data };
+    return this.accepted({ ...classifyIngestion(requestedIds, data), data });
   }
 
   async addTextMemory(text, options = {}) {
@@ -595,7 +600,36 @@ export class HydraClient {
       },
       { timeoutMs: this.writeTimeoutMs }
     );
-    return { ...classifyIngestion(requestedIds, data), data };
+    return this.accepted({ ...classifyIngestion(requestedIds, data), data });
+  }
+
+  async accepted(result) {
+    await this.notify(this.onAccepted, result.acceptedIds);
+    return result;
+  }
+
+  // A failure to record the ids must not turn a stored write or a delete into a failed one.
+  async notify(listener, ids) {
+    if (!listener || !ids?.length) {
+      return;
+    }
+    try {
+      await listener(ids);
+    } catch {
+      // the request itself succeeded
+    }
+  }
+
+  /**
+   * Indexing status per id, from GET /context/status.
+   * @returns {Promise<Map<string, { indexing_status?: string, error_code?: string, error_message?: string }>>}
+   */
+  async ingestionStatus(ids, options = {}) {
+    const data = await this._hydra.context.ingestionStatus(
+      { ids: ids.join(",") },
+      { timeoutMs: options.timeoutMs ?? this.requestTimeoutMs }
+    );
+    return new Map((Array.isArray(data?.statuses) ? data.statuses : []).map((entry) => [String(entry?.id), entry]));
   }
 
   // Returns { deletedIds, failedIds, data }: which ids the server confirmed
@@ -608,10 +642,12 @@ export class HydraClient {
     if (!ids.length) {
       return { deletedIds: [], failedIds: [] };
     }
-    return this._hydra.context.delete(
+    const result = await this._hydra.context.delete(
       { ids, kind: "memory" },
       { timeoutMs: options.timeoutMs ?? this.writeTimeoutMs }
     );
+    await this.notify(this.onDeleted, result.deletedIds);
+    return result;
   }
 
   async deleteMemory(memoryId, options = {}) {
@@ -626,10 +662,12 @@ export class HydraClient {
     if (!knowledgeIds.length) {
       return { deletedIds: [], failedIds: [] };
     }
-    return this._hydra.context.delete(
+    const result = await this._hydra.context.delete(
       { ids: knowledgeIds, kind: "knowledge" },
       { timeoutMs: options.timeoutMs ?? this.writeTimeoutMs }
     );
+    await this.notify(this.onDeleted, result.deletedIds);
+    return result;
   }
 }
 
