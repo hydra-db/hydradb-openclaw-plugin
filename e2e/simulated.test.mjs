@@ -542,7 +542,6 @@ describe("adapter handlers", { skip: HOST.adapter ? false : "this host loads no 
 
 describe("gateway methods", { skip: HOST.adapter?.kind === "openclaw" ? false : "only the OpenClaw shim has gateway methods", concurrency: 8 }, () => {
   const FAST = { HYDRADB_AWAIT_POLL_MS: "50", HYDRADB_AWAIT_TURN_GRACE_MS: "600" };
-  const HINT = "plugins.entries.hydradb.hooks.allowConversationAccess: true";
   const gateway = (method, params, extra = {}) => ({ fire: "gateway", data: { method, params }, ...extra });
   const setCapture = (enabled) => gateway("memory.setCapture", { enabled });
   const awaitIngestion = (params = { timeoutMs: 5000 }, extra) => gateway("memory.awaitIngestion", params, extra);
@@ -558,7 +557,7 @@ describe("gateway methods", { skip: HOST.adapter?.kind === "openclaw" ? false : 
     const run = await runAdapter(sb, steps, options);
     assertNoKey(run);
     for (const step of run.output.steps) assert.equal(step.error, undefined, `${step.fire} threw: ${step.error}`);
-    covered.add("cmd:await-completion");
+    covered.add("cmd:ingestion");
     return run;
   }
 
@@ -567,6 +566,7 @@ describe("gateway methods", { skip: HOST.adapter?.kind === "openclaw" ? false : 
       const run = await gatewayRun(sb, [...turn("g1", P1, R1), awaitIngestion()]);
       assert.deepEqual(run.output.methods, { "memory.setCapture": { scope: "operator.write" }, "memory.awaitIngestion": { scope: "operator.write" } });
       assert.deepEqual(run.output.steps[1].spawned, ["stop"]);
+      assert.equal(sim.count("ingest"), 1, "a turn took more than one save");
       assert.ok(sent(sim).includes(R1), "the turn was not saved");
       const [reply] = replies(run);
       assert.equal(reply.ok, true);
@@ -707,24 +707,36 @@ describe("gateway methods", { skip: HOST.adapter?.kind === "openclaw" ? false : 
     );
   }
 
-  test("a save that still fails is reported as failed", async () =>
+  test("a save that still fails at the deadline is pending, and the next gateway sends it again", async () =>
     isolated("gw-retry-fail", { ...FAST, HYDRADB_CAPTURE_MODE: "turn" }, async ({ sim, sb }) => {
       sim.setResult("ingest", "500");
-      const reply = replies(await gatewayRun(sb, [...turn("g11", P1, R1), awaitIngestion()]))[0].payload;
-      assert.deepEqual([reply.status, reply.pending, reply.errors.map((error) => error.code)], ["failed", 0, ["SAVE_FAILED"]]);
-      assert.match(reply.errors[0].id, /^claude-turn:g11:/);
-      assert.match(reply.errors[0].message, /500/);
+      const first = replies(await gatewayRun(sb, [...turn("g11", P1, R1), awaitIngestion({ timeoutMs: 2500 })]))[0].payload;
+      assert.deepEqual([first.status, first.pending, first.failed], ["timeout", 1, 0]);
+      assert.match(first.message, /A save has not worked yet: .*500/);
+      sim.setResult("ingest", null);
+      const next = replies(await gatewayRun(sb, [awaitIngestion()]))[0].payload;
+      assert.deepEqual([next.status, next.completed], ["completed", 1]);
+      assert.ok(sent(sim).includes(R1));
     })
   );
 
-  test("a turn whose agent_end never comes is reported once, with the allowConversationAccess hint", async () =>
+  test("a turn whose agent_end has not come at the deadline is pending", async () =>
     isolated("gw-noend", FAST, async ({ sb }) => {
-      const [first, second] = replies(await gatewayRun(sb, [prompt("g12", P1), awaitIngestion(), awaitIngestion()]));
-      assert.deepEqual([first.payload.status, first.payload.failed], ["failed", 1]);
-      assert.equal(first.payload.errors[0].code, "AGENT_END_MISSING");
-      assert.ok(first.payload.errors[0].message.includes(HINT), first.payload.errors[0].message);
-      assert.ok(first.payload.message.includes(HINT));
-      assert.equal(second.payload.status, "completed");
+      const [first, second] = replies(await gatewayRun(sb, [prompt("g12", P1), awaitIngestion({ timeoutMs: 800 }), awaitIngestion({ timeoutMs: 300 })]));
+      for (const { payload } of [first, second]) {
+        assert.deepEqual([payload.status, payload.pending, payload.failed], ["timeout", 1, 0]);
+        assert.match(payload.message, /1 of them are turns that have not ended/);
+      }
+    })
+  );
+
+  test("capture comes back on when the gateway restarts in the same process", async () =>
+    isolated("gw-restart", FAST, async ({ sim, sb }) => {
+      const restart = { fire: "gateway_stop", data: {} };
+      const run = await gatewayRun(sb, [setCapture(false), ...turn("g18", "Asked before the restart, about the ledger.", "Answered before the restart."), restart, ...turn("g18", P1, R1), awaitIngestion()]);
+      covered.add("hook:gateway_stop");
+      assert.equal(replies(run)[1].payload.completed, 1);
+      assert.ok(sent(sim).includes(R1) && !sent(sim).includes("before the restart"));
     })
   );
 
@@ -766,14 +778,14 @@ describe("gateway methods", { skip: HOST.adapter?.kind === "openclaw" ? false : 
     })
   );
 
-  test("two concurrent calls both finish", async () =>
+  test("two concurrent calls both finish and both count the item", async () =>
     isolated("gw-concurrent", FAST, async ({ sim, sb }) => {
       let reads = 0;
       sim.setStatus(() => (++reads <= 4 ? { indexing_status: "processing" } : {}));
       const run = await gatewayRun(sb, [...turn("g16", P1, R1), awaitIngestion(undefined, { background: true }), awaitIngestion(undefined, { background: true }), { join: true }]);
       const [a, b] = run.output.steps.slice(2).map((step) => step.result.payload);
       assert.deepEqual([a.status, b.status], ["completed", "completed"]);
-      assert.ok(a.completed + b.completed >= 1);
+      assert.deepEqual([a.completed, b.completed], [1, 1]);
     })
   );
 
@@ -794,6 +806,36 @@ describe("gateway methods", { skip: HOST.adapter?.kind === "openclaw" ? false : 
       assert.ok(polled.some((id) => id.startsWith("manual-memory:")), `the note was not waited for: ${polled}`);
       assert.ok(polled.some((id) => id.startsWith("claude-file:")), `the synced file was not waited for: ${polled}`);
       assert.deepEqual([reply.status, reply.completed], ["completed", 2]);
+    })
+  );
+
+  test("a workspace sync that failed is run again by await", async () =>
+    isolated("gw-sync-retry", FAST, async ({ sim, sb }) => {
+      await sb.writeFile("CLAUDE.md", "# Project\nDeploys go out on Tuesday afternoons.\n");
+      sim.setResult("ingest", "500", 1);
+      const reply = replies(await gatewayRun(sb, [{ fire: "session_start", data: { sessionId: "g19" } }, awaitIngestion({ timeoutMs: 15000 })]))[0].payload;
+      assert.deepEqual([reply.status, reply.completed], ["completed", 1]);
+      assert.ok(sent(sim).includes("Tuesday afternoons"));
+    })
+  );
+
+  test("a synced file that was deleted later is not waited for", async () =>
+    isolated("gw-deleted", FAST, async ({ sim, sb }) => {
+      const sync = { fire: "session_start", data: { sessionId: "g20" } };
+      await sb.writeFile("CLAUDE.md", "# Project\nDeploys go out on Tuesday afternoons.\n");
+      await sb.writeFile("notes/tmp.md", "# Temp\nA scratch note the agent removed later.\n");
+      await gatewayRun(sb, [sync]);
+      await sb.removeFile("notes/tmp.md");
+      await gatewayRun(sb, [sync]);
+      const deleted = sim.requests.filter((request) => request.family === "delete").flatMap((request) => request.json.ids);
+      assert.ok(deleted.length, "the file was not deleted from HydraDB");
+      sim.setStatus((id) => (deleted.includes(id) ? { indexing_status: "errored", error_code: "FILE_NOT_FOUND", message: "ID not found" } : {}));
+      const file = path.join(sb.dataDir, "pending-ingest.json");
+      const long = new Date(Date.now() - 60000).toISOString();
+      const entries = JSON.parse(await fs.readFile(file, "utf8"));
+      await fs.writeFile(file, JSON.stringify(entries.map((entry) => ({ ...entry, acceptedAt: long }))));
+      const reply = replies(await gatewayRun(sb, [awaitIngestion()]))[0].payload;
+      assert.deepEqual([reply.status, reply.completed, reply.failed], ["completed", 1, 0]);
     })
   );
 

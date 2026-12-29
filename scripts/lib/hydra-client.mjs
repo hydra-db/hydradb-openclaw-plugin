@@ -434,14 +434,16 @@ export class HydraClient {
     baseUrl = DEFAULT_API_BASE,
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     writeTimeoutMs = DEFAULT_WRITE_TIMEOUT_MS,
-    // Called with the ids of every ingest the API accepted.
+    // Called with the ids of every ingest the API accepted, and of every confirmed delete.
     onAccepted,
+    onDeleted,
     // Test seams only (never set in production): inject a capturing fetch or a
     // spy SDK client so wire-level tests need no network. Forwarded verbatim.
     fetch: fetchImpl,
     sdkClient
   } = {}) {
     this.onAccepted = onAccepted;
+    this.onDeleted = onDeleted;
     // Kept as public fields: plugin code duck-types tenantId/subTenantId
     // (workspace-sync.mjs) and other call sites read them directly.
     this.tenantId = tenantId;
@@ -567,16 +569,21 @@ export class HydraClient {
     return this.accepted({ ...classifyIngestion(requestedIds, data), data });
   }
 
-  // A failure to record the ids must not turn a stored write into a failed one.
   async accepted(result) {
-    if (result.acceptedIds.length && this.onAccepted) {
-      try {
-        await this.onAccepted(result.acceptedIds);
-      } catch {
-        // await-completion then does not wait for these ids; the write itself succeeded
-      }
-    }
+    await this.notify(this.onAccepted, result.acceptedIds);
     return result;
+  }
+
+  // A failure to record the ids must not turn a stored write or a delete into a failed one.
+  async notify(listener, ids) {
+    if (!listener || !ids?.length) {
+      return;
+    }
+    try {
+      await listener(ids);
+    } catch {
+      // the request itself succeeded
+    }
   }
 
   /**
@@ -601,10 +608,12 @@ export class HydraClient {
     if (!ids.length) {
       return { deletedIds: [], failedIds: [] };
     }
-    return this._hydra.context.delete(
+    const result = await this._hydra.context.delete(
       { ids, kind: "memory" },
       { timeoutMs: options.timeoutMs ?? this.writeTimeoutMs }
     );
+    await this.notify(this.onDeleted, result.deletedIds);
+    return result;
   }
 
   async deleteMemory(memoryId, options = {}) {
@@ -619,10 +628,12 @@ export class HydraClient {
     if (!knowledgeIds.length) {
       return { deletedIds: [], failedIds: [] };
     }
-    return this._hydra.context.delete(
+    const result = await this._hydra.context.delete(
       { ids: knowledgeIds, kind: "knowledge" },
       { timeoutMs: options.timeoutMs ?? this.writeTimeoutMs }
     );
+    await this.notify(this.onDeleted, result.deletedIds);
+    return result;
   }
 }
 

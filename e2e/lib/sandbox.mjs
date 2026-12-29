@@ -168,7 +168,8 @@ export async function createSandbox(label, settings = {}) {
     },
 
     async cleanup() {
-      await fs.rm(base, { recursive: true, force: true });
+      // A background run of the plugin can still be writing here.
+      await fs.rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   };
   return sandbox;

@@ -629,9 +629,9 @@ if (HOST.adapter) {
 }
 
 // The evaluation-harness flow: ingest a conversation, stop saving, wait until HydraDB has
-// finished it, then ask. memory.awaitIngestion starts the engine's await-completion.
+// finished it, then ask. memory.awaitIngestion starts the engine's ingestion steps.
 if (HOST.adapter?.kind === "openclaw") {
-  scenario("gateway.await_ingestion", { covers: ["cmd:await-completion"] }, async () => {
+  scenario("gateway.await_ingestion", { covers: ["cmd:ingestion", "hook:gateway_stop"] }, async () => {
     const sb = await createSandbox("gateway", { HYDRADB_API_KEY: API_KEY, HYDRADB_DATABASE: seed.database, HYDRADB_COLLECTION: "", HYDRADB_BASE_URL: BASE_URL });
     seed.sandboxes.gateway = sb;
     const sessionId = `${SESSION_ID}-gw`;
@@ -650,15 +650,18 @@ if (HOST.adapter?.kind === "openclaw") {
       gateway("memory.setCapture", { enabled: false }),
       fire("agent_end", prompt, reply),
       gateway("memory.awaitIngestion", { timeoutMs: INDEX_BUDGET_MS }),
-      gateway("memory.awaitIngestion", {})
+      gateway("memory.awaitIngestion", {}),
+      { fire: "gateway_stop", data: {} },
+      gateway("memory.setCapture", { enabled: true })
     ], { timeoutMs: INDEX_BUDGET_MS + 60000 });
     assertNoKey(run);
     for (const step of run.output.steps) assert.ok(!step.error, `${step.fire} threw: ${step.error}`);
-    const [waited, again] = run.output.steps.filter((step) => step.fire === "gateway").slice(-2).map((step) => step.result);
+    const [waited, again, restarted] = run.output.steps.filter((step) => step.fire === "gateway").slice(-3).map((step) => step.result);
     assert.equal(waited.ok, true, JSON.stringify(waited.error));
     assert.deepEqual([waited.payload.status, waited.payload.pending, waited.payload.failed], ["completed", 0, 0], waited.payload.message);
     assert.ok(waited.payload.completed >= 1, "nothing was waited for");
     assert.deepEqual([again.payload.status, again.payload.completed], ["completed", 0], "a finished id was reported again");
+    assert.equal(restarted.payload.previous, true, "capture stayed off after the gateway stopped");
 
     const id = `claude-session:${sessionId}:memory`;
     const statuses = await api.sourceStatuses(seed.database, [id]);

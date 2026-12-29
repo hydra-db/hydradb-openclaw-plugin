@@ -225,32 +225,23 @@ test("background runs with no lane start at once", async () => {
   assert.ok(Date.now() - started < 1100, `two 0.6 s runs took ${Date.now() - started} ms`);
 });
 
-test("an awaited run with its own time limit outlives the recall limit", async () => {
+test("start() resolves when its run has ended, with how it ended", async () => {
   const { createEngineRunner } = await runnerModule();
   const fake = fakeRunner();
-  const runner = createEngineRunner({
-    runner: fake.script,
-    env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "0.6" }),
-    recallTimeoutMs: 200
-  });
-  assert.match(await runner.run("await-completion", "long", { timeoutMs: 5000 }), /ctx for long/);
-  assert.equal(await runner.run("await-completion", "short", { timeoutMs: 100 }), "");
-});
+  const runner = createEngineRunner({ runner: fake.script, env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "0.4" }), backgroundTimeoutMs: 5000 });
+  let isLaterDone = false;
+  const first = runner.start("stop", "before", { lane: "turn:e" });
+  const later = runner.start("stop", "after", { lane: "turn:e" }).then(() => (isLaterDone = true));
+  const { stdout, ...ended } = await first;
+  assert.deepEqual(ended, { code: 0, timedOut: false });
+  assert.match(stdout, /ctx for before/);
+  assert.equal(isLaterDone, false, "the runs of one lane ended together");
+  await later;
 
-test("settled() waits for the background runs asked for before it, and only those", async () => {
-  const { createEngineRunner, whenIdle } = await runnerModule();
-  const fake = fakeRunner();
-  const runner = createEngineRunner({ runner: fake.script, env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "0.4" }) });
-  runner.start("stop", "before", { lane: "turn:e" });
-  const settled = runner.settled();
-  runner.start("stop", "after", { lane: "turn:e" });
-  const awaited = runner.run("await-completion", "awaited", { timeoutMs: 5000 });
-  await settled;
-  const ended = readLog(fake.log).filter((line) => line.startsWith("end"));
-  assert.ok(ended.includes("end stop before"), "settled() resolved before the earlier run ended");
-  assert.ok(!ended.includes("end stop after"), "settled() waited for a run asked for after it");
-  await awaited;
-  await whenIdle();
+  const failing = createEngineRunner({ runner: path.join(tempDir("no-runner"), "missing.sh"), env: () => CLEAN_ENV });
+  assert.notEqual((await failing.start("stop", "x")).code, 0);
+  const slow = createEngineRunner({ runner: fake.script, env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "5" }), backgroundTimeoutMs: 200 });
+  assert.deepEqual(await slow.start("stop", "stopped"), { code: null, timedOut: true, stdout: "" });
 });
 
 // ---- parallel sessions -------------------------------------------------------------------

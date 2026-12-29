@@ -17,14 +17,13 @@ import { startSimulator } from "../e2e/simulator.mjs";
 process.env.HYDRADB_AWAIT_POLL_MS = "50";
 process.env.HYDRADB_AWAIT_TURN_GRACE_MS = "600";
 const { createEngineRunner } = await import("../scripts/lib/engine-runner.mjs");
-const { createIngestion } = await import("../scripts/lib/ingestion.mjs");
+const { createIngestion, turnLane } = await import("../scripts/lib/ingestion.mjs");
 
 // The engine reads project config from the working directory; none may reach these tests.
 const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "hydradb-ingestion-cwd-"));
 process.chdir(cwd);
 process.on("exit", () => fs.rmSync(cwd, { recursive: true, force: true }));
 
-const UNENDED = { code: "NO_END", message: "the host never reported the end of this turn" };
 const PROMPT = "What did we decide about the payments deploy window?";
 const REPLY = "We moved the payments deploy window to Tuesday afternoon.";
 
@@ -41,28 +40,25 @@ async function withIngestion(label, body, settings = {}) {
   });
   const env = sb.env({ CLAUDE_PLUGIN_DATA: sb.dataDir });
   const engine = createEngineRunner();
-  const ingestion = createIngestion({ engine, unendedTurn: UNENDED });
+  const ingestion = createIngestion({ engine });
+  let runs = 0;
   const host = {
-    async start(sessionId, prompt = PROMPT) {
-      const ingested = ingestion.startTurn(sessionId);
+    async start(sessionId, prompt = PROMPT, runId = `run-${(runs += 1)}`) {
+      const ingested = ingestion.startTurn({ sessionId, runId, prompt });
       const input = { session_id: sessionId, prompt, ...(ingested ? {} : { ingestion_paused: true }) };
-      await engine.run("user-prompt-submit", JSON.stringify(input), { lane: sessionId, env });
-    },
-    end(sessionId, reply = REPLY) {
-      if (!ingestion.endTurn(sessionId)) return;
-      engine.start("stop", JSON.stringify({ session_id: sessionId, last_assistant_message: reply }), { lane: sessionId, env });
+      await engine.run("user-prompt-submit", JSON.stringify(input), { lane: turnLane(sessionId), env });
+      return (reply = REPLY) => ingestion.endTurn({ sessionId, runId, reply, env });
     },
     async turn(sessionId, prompt, reply) {
-      await host.start(sessionId, prompt);
-      host.end(sessionId, reply);
+      (await host.start(sessionId, prompt))(reply);
     }
   };
   const saved = () => sim.requests.filter((request) => request.family === "ingest").map((request) => request.form.memories).join("\n");
   const awaitCompletion = (timeoutMs = 5000) => ingestion.awaitCompletion({ timeoutMs, env });
   try {
-    await body({ sim, ingestion, host, saved, awaitCompletion });
+    await body({ sim, env, ingestion, host, saved, awaitCompletion });
   } finally {
-    await engine.settled();
+    // A run that still talks to the simulator ends when it is gone.
     await sim.close();
     await sb.cleanup();
   }
@@ -72,15 +68,15 @@ describe("ingestion", { concurrency: 6 }, () => {
   for (const mode of ["session-upsert", "turn"]) {
     test(`a turn started before pause() is saved, and one started while paused never is, also after resume() (${mode})`, () =>
       withIngestion("pause", async ({ ingestion, host, saved, awaitCompletion }) => {
-        await host.start("s");
+        const end = await host.start("s");
         ingestion.pause();
-        host.end("s");
+        end();
         assert.equal((await awaitCompletion()).completed, 1);
         assert.ok(saved().includes(REPLY), "the turn started before pause() was not saved");
 
-        await host.start("s", "Question asked while paused, about the ledger.");
+        const endPaused = await host.start("s", "Question asked while paused, about the ledger.");
         ingestion.resume();
-        host.end("s", "Answer given while paused, about the ledger.");
+        endPaused("Answer given while paused, about the ledger.");
         await host.turn("s", "Which team owns the billing service now?", "The platform team owns the billing service.");
         assert.equal((await awaitCompletion()).status, "completed");
         assert.ok(saved().includes("The platform team owns the billing service."), "the turn after resume() was not saved");
@@ -88,19 +84,21 @@ describe("ingestion", { concurrency: 6 }, () => {
       }, { HYDRADB_CAPTURE_MODE: mode }));
   }
 
-  test("pause() and resume() called twice are the same as called once", () => {
-    const ingestion = createIngestion({ engine: createEngineRunner(), unendedTurn: UNENDED });
+  test("pause() and resume() called twice are the same as called once, and restart() resumes", () => {
+    const ingestion = createIngestion({ engine: createEngineRunner() });
     assert.equal(ingestion.paused, false, "ingestion is paused before anyone paused it");
     ingestion.pause();
     ingestion.pause();
     assert.equal(ingestion.paused, true);
-    assert.equal(ingestion.startTurn("s"), false);
+    assert.equal(ingestion.startTurn({ sessionId: "s", runId: "r1", prompt: PROMPT }), false);
     ingestion.resume();
     ingestion.resume();
     assert.equal(ingestion.paused, false);
-    assert.equal(ingestion.endTurn("s"), false, "resume() let a turn started while paused be saved");
-    assert.equal(ingestion.startTurn("s"), true);
-    assert.equal(ingestion.endTurn("s"), true);
+    assert.equal(ingestion.startTurn({ sessionId: "s", runId: "r1", prompt: PROMPT }), false, "resume() let a turn started while paused be saved");
+    assert.equal(ingestion.startTurn({ sessionId: "s", runId: "r2", prompt: PROMPT }), true);
+    ingestion.pause();
+    ingestion.restart();
+    assert.equal(ingestion.paused, false);
   });
 
   test("awaitCompletion() is completed when every item is finished, or there is none", () =>
@@ -126,12 +124,13 @@ describe("ingestion", { concurrency: 6 }, () => {
       assert.equal((await awaitCompletion()).status, "completed");
     }));
 
-  test("awaitCompletion() retries a failed save, and is failed while the save still fails", () =>
+  test("awaitCompletion() sends a failed save again until its time is up", () =>
     withIngestion("unsaved", async ({ sim, host, awaitCompletion }) => {
       sim.setResult("ingest", "500");
       await host.turn("s");
-      const result = await awaitCompletion();
-      assert.deepEqual([result.status, result.pending, result.errors.map((error) => error.code)], ["failed", 0, ["SAVE_FAILED"]]);
+      const result = await awaitCompletion(2500);
+      assert.deepEqual([result.status, result.pending, result.failed], ["timeout", 1, 0]);
+      assert.match(result.message, /A save has not worked yet: .*500/);
       sim.setResult("ingest", null);
       const next = await awaitCompletion();
       assert.deepEqual([next.status, next.completed], ["completed", 1]);
@@ -149,23 +148,32 @@ describe("ingestion", { concurrency: 6 }, () => {
       assert.deepEqual([next.status, next.pending, next.completed], ["completed", 0, 1]);
     }));
 
-  test("a turn whose end never arrives is failed with the host's error, once", () =>
+  test("a turn that has not ended is pending", () =>
     withIngestion("unended", async ({ host, awaitCompletion }) => {
       await host.start("s");
-      const result = await awaitCompletion();
-      assert.deepEqual([result.status, result.failed, result.errors], ["failed", 1, [{ id: "s", ...UNENDED }]]);
-      assert.ok(result.waitedMs >= 600, `gave the turn only ${result.waitedMs} ms to end`);
-      assert.equal((await awaitCompletion()).status, "completed");
+      const result = await awaitCompletion(400);
+      assert.deepEqual([result.status, result.pending, result.failed], ["timeout", 1, 0]);
+      assert.equal(result.message, "1 item(s) are still being processed. 1 of them are turns that have not ended.");
     }));
 
-  test("two awaitCompletion() calls at once both finish, and one of them counts the item", () =>
+  test("two awaitCompletion() calls at once both finish and both count the item", () =>
     withIngestion("concurrent", async ({ sim, host, awaitCompletion }) => {
       let reads = 0;
       sim.setStatus(() => (++reads <= 4 ? { indexing_status: "processing" } : {}));
       await host.turn("s");
       const [a, b] = await Promise.all([awaitCompletion(), awaitCompletion()]);
-      assert.deepEqual([a.status, b.status], ["completed", "completed"]);
-      assert.equal(a.completed + b.completed, 1);
+      assert.deepEqual([a.status, a.completed, b.status, b.completed], ["completed", 1, "completed", 1]);
+    }));
+
+  test("a workspace sync HydraDB keeps refusing is an error, reported once", () =>
+    withIngestion("sync", async ({ sim, env, ingestion, awaitCompletion }) => {
+      fs.writeFileSync(path.join(cwd, "CLAUDE.md"), "# Project\nDeploys go out on Tuesday afternoons.\n");
+      sim.setResult("ingest", "400");
+      ingestion.syncWorkspace({ env });
+      const result = await awaitCompletion(20000);
+      assert.deepEqual([result.status, result.pending, result.errors.map((error) => [error.id, error.code])], ["failed", 0, [["workspace-sync", "SYNC_FAILED"]]]);
+      assert.match(result.errors[0].message, /ingest failed/);
+      assert.equal((await awaitCompletion()).status, "completed");
     }));
 
   test("awaitCompletion() is unavailable without a key, and when HydraDB refuses the key", async () => {
@@ -204,7 +212,7 @@ describe("gateway wrappers", async () => {
       return result;
     }
   };
-  globalThis[Symbol.for("hydradb.openclaw")] = { engine: createEngineRunner(), ingestion };
+  globalThis[Symbol.for("hydradb.openclaw")] = { runners: [], engine: createEngineRunner(), ingestion };
   const methods = {};
   (await import("../index.js")).default({
     config: { database: "from-plugin-config" },

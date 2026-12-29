@@ -1,0 +1,448 @@
+// What memory.setCapture and memory.awaitIngestion promise, tested through the shipped index.js in
+// this process: its hooks are fired as a gateway fires them, over the real engine and the API
+// simulator. Each test has its own plugin instance, sandbox and simulator, so they run at once.
+//
+//   node --test e2e/gateway.test.mjs
+
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { describe, test } from "node:test";
+import { pathToFileURL } from "node:url";
+
+import { createSandbox } from "./lib/sandbox.mjs";
+import { startSimulator } from "./simulator.mjs";
+
+// The module reads its test-only intervals when it loads.
+const FAST = { HYDRADB_AWAIT_POLL_MS: "50", HYDRADB_AWAIT_TURN_GRACE_MS: "600" };
+Object.assign(process.env, FAST);
+
+const SHARED = Symbol.for("hydradb.openclaw");
+const PLUGIN = new URL("../index.js", import.meta.url).href;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+let loads = 0;
+let loading = Promise.resolve();
+/**
+ * A plugin instance that shares nothing with the others, as in its own gateway process. With
+ * `running`, what an earlier load shared, it is the next load in that process.
+ */
+function loadPlugin(url = PLUGIN, running) {
+  loading = loading.then(async () => {
+    if (running) globalThis[SHARED] = running;
+    else delete globalThis[SHARED];
+    const { default: register } = await import(`${url}?gateway=${loads++}`);
+    const shared = globalThis[SHARED];
+    delete globalThis[SHARED];
+    return { register, shared };
+  });
+  return loading;
+}
+
+async function until(check, what, timeoutMs = 8000) {
+  const end = Date.now() + timeoutMs;
+  while (!(await check())) {
+    assert.ok(Date.now() < end, `gave up waiting until ${what}`);
+    await sleep(20);
+  }
+}
+
+/** One gateway: its simulator, its data directory and the plugin's handlers. */
+async function withGateway(label, body, { settings = {}, slowMs = 3000 } = {}) {
+  const sim = await startSimulator({ slowMs });
+  const sb = await createSandbox(label, {
+    HYDRADB_API_KEY: "hdb_sim_0123456789abcdef01234567",
+    HYDRADB_DATABASE: "sim-db",
+    HYDRADB_COLLECTION: "",
+    HYDRADB_BASE_URL: sim.url,
+    HYDRADB_AUTO_RECALL: "false",
+    ...settings
+  });
+  const env = sb.env({ ...FAST, CLAUDE_PLUGIN_DATA: sb.dataDir });
+  const { register, shared } = await loadPlugin();
+  const hooks = {};
+  const methods = {};
+  const load = (entry = register) => entry({ config: {}, on: (name, handler) => (hooks[name] = handler), registerGatewayMethod: (name, handler) => (methods[name] = handler) });
+  load();
+  // The plugin reads the environment when a hook or method is called.
+  const inEnv = (call) => {
+    const own = process.env;
+    process.env = env;
+    try {
+      return call();
+    } finally {
+      process.env = own;
+    }
+  };
+  const gw = {
+    sim,
+    sb,
+    env,
+    hooks,
+    load,
+    shared,
+    prompt: (session, prompt, run = `${session}-run`) => inEnv(() => hooks.before_prompt_build({ prompt, messages: [] }, { sessionId: session, runId: run })),
+    end: (session, reply, run = `${session}-run`, extra = {}) =>
+      inEnv(() => hooks.agent_end({ success: true, messages: [{ role: "assistant", content: [{ type: "text", text: reply }] }], ...extra }, { sessionId: session, runId: run })),
+    turns: 0,
+    async turn(session, prompt, reply) {
+      const run = `${session}-run-${gw.turns++}`;
+      await gw.prompt(session, prompt, run);
+      await gw.end(session, reply, run);
+    },
+    async call(method, params, client = null) {
+      let answer;
+      const started = Date.now();
+      await inEnv(() => methods[method]({ params, client, respond: (ok, payload, error) => (answer = { ok, payload, error }) }));
+      return { ...answer, ms: Date.now() - started };
+    },
+    /** The reply of memory.awaitIngestion, and `ms`, how long the call took. */
+    async wait(timeoutMs = 10000, client) {
+      const { ok, payload, error, ms } = await gw.call("memory.awaitIngestion", { timeoutMs }, client);
+      return ok ? { ...payload, ms } : { error, ms };
+    },
+    sent: () => sim.requests.filter((request) => request.family === "ingest").flatMap((request) => JSON.parse(request.form.memories || "[]")),
+    isSent: (text) => JSON.stringify(gw.sent()).includes(text),
+    ledger: async () => JSON.parse(await fs.readFile(path.join(sb.dataDir, "pending-ingest.json"), "utf8").catch(() => "[]"))
+  };
+  try {
+    return await body(gw);
+  } finally {
+    // A run that still talks to the simulator ends when it is gone.
+    await sim.close();
+    await sb.cleanup();
+  }
+}
+
+const P = (topic) => `What did we decide about the ${topic}, and since when?`;
+const R = (topic) => `We decided the ${topic} on Tuesday afternoon, with Dana on call.`;
+const counts = ({ status, pending, completed, failed }) => [status, pending, completed, failed];
+const TURN_MODE = { settings: { HYDRADB_CAPTURE_MODE: "turn" } };
+
+describe("memory.awaitIngestion", { concurrency: 8 }, () => {
+  test("a save that is still being sent at the deadline is pending, and the reply comes within 2 s of it", () =>
+    withGateway("sending", async (gw) => {
+      gw.sim.setResult("ingest", "timeout", 1);
+      await gw.turn("s", P("freeze"), R("freeze"));
+      const first = await gw.wait(1000);
+      assert.deepEqual(counts(first), ["timeout", 1, 0, 0]);
+      assert.ok(first.ms < 3000, `answered ${first.ms} ms after a 1000 ms deadline`);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+    })
+  );
+
+  test("saves that hang do not hold the reply past the deadline, and each one is counted", () =>
+    withGateway("hanging", async (gw) => {
+      gw.sim.setResult("ingest", "timeout");
+      for (let i = 0; i < 4; i += 1) await gw.turn(`s${i}`, P(`freeze ${i}`), R(`freeze ${i}`));
+      const reply = await gw.wait(1000);
+      assert.deepEqual([reply.status, reply.pending], ["timeout", 4]);
+      assert.ok(reply.ms < 3000, `answered ${reply.ms} ms after a 1000 ms deadline`);
+    }, { settings: { HYDRADB_WRITE_TIMEOUT_MS: "2000" }, slowMs: 4000 })
+  );
+
+  for (const mode of ["session-upsert", "turn"]) {
+    test(`a save that keeps failing is tried until the deadline, and is pending then (${mode})`, () =>
+      withGateway("failing", async (gw) => {
+        gw.sim.setResult("ingest", "500");
+        await gw.turn("s", P("freeze"), R("freeze"));
+        const first = await gw.wait(3000);
+        assert.deepEqual([first.status, first.pending, first.failed], ["timeout", 1, 0]);
+        assert.match(first.message, /A save has not worked yet: .*500/);
+        assert.ok(gw.sim.count("ingest") >= 4, `tried ${gw.sim.count("ingest")} times`);
+        gw.sim.setResult("ingest", "503", 2);
+        assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+        assert.ok(gw.isSent(R("freeze")));
+      }, { settings: { HYDRADB_CAPTURE_MODE: mode } })
+    );
+
+    test(`a save HydraDB rejects is failed in one reply and not sent again by later calls (${mode})`, () =>
+      withGateway("rejected", async (gw) => {
+        gw.sim.setResult("ingest", "400");
+        await gw.turn("s", P("freeze"), R("freeze"));
+        const first = await gw.wait();
+        assert.deepEqual([first.status, first.pending, first.failed, first.errors[0].code], ["failed", 0, 1, "SAVE_FAILED"]);
+        assert.match(first.errors[0].message, /400/);
+        const sent = gw.sim.count("ingest");
+        assert.deepEqual(counts(await gw.wait()), ["completed", 0, 0, 0]);
+        assert.equal(gw.sim.count("ingest"), sent, "a rejected save was sent again");
+        gw.sim.setResult("ingest", null);
+        await gw.turn("s", P("ledger"), R("ledger"));
+        assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      }, { settings: { HYDRADB_CAPTURE_MODE: mode } })
+    );
+  }
+
+  test("a key HydraDB refuses on a save is UNAVAILABLE, and the save works once the key does", () =>
+    withGateway("refused", async (gw) => {
+      gw.sim.setResult("ingest", "401");
+      await gw.turn("s", P("freeze"), R("freeze"));
+      const refused = await gw.wait();
+      assert.equal(refused.error?.code, "UNAVAILABLE", JSON.stringify(refused));
+      assert.match(refused.error.message, /401/);
+      gw.sim.setResult("ingest", null);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+    }, TURN_MODE)
+  );
+
+  test("a status read of a database that does not exist is UNAVAILABLE", () =>
+    withGateway("nodb", async (gw) => {
+      await gw.turn("s", P("freeze"), R("freeze"));
+      gw.sim.setResult("status", "404");
+      const reply = await gw.wait();
+      assert.equal(reply.error?.code, "UNAVAILABLE", JSON.stringify(reply));
+    })
+  );
+
+  test("a turn that is still running is pending at the deadline, also in the next call, and is saved when it ends", () =>
+    withGateway("running", async (gw) => {
+      await gw.prompt("s", P("freeze"));
+      for (const timeoutMs of [1200, 300]) {
+        const reply = await gw.wait(timeoutMs);
+        assert.deepEqual(counts(reply), ["timeout", 1, 0, 0]);
+        assert.match(reply.message, /1 of them are turns that have not ended/);
+      }
+      const wait = gw.wait();
+      await sleep(900);
+      await gw.end("s", R("freeze"));
+      assert.deepEqual(counts(await wait), ["completed", 0, 1, 0]);
+      assert.ok(gw.isSent(R("freeze")));
+    })
+  );
+
+  test("a turn that is still running does not keep the finished items of other sessions pending", () =>
+    withGateway("stray", async (gw) => {
+      await gw.prompt("stray", P("freeze"));
+      await gw.turn("s", P("ledger"), R("ledger"));
+      assert.deepEqual(counts(await gw.wait(2500)), ["timeout", 1, 1, 0]);
+    })
+  );
+
+  test("a turn that never ends is waited for only briefly once the next turn of its session starts", () =>
+    withGateway("dead", async (gw) => {
+      await gw.prompt("s", P("freeze"), "dead-run");
+      await gw.turn("s", P("ledger"), R("ledger"));
+      const reply = await gw.wait();
+      assert.deepEqual(counts(reply), ["completed", 0, 1, 0]);
+      assert.ok(reply.ms < 5000, `waited ${reply.ms} ms for a dead turn`);
+      await gw.end("s", R("freeze"), "dead-run");
+      await gw.wait();
+      const text = gw.sent().at(-1).text;
+      assert.ok(text.includes(P("freeze")) && text.includes(R("freeze")), "a turn that ended late was not saved with its own prompt");
+    })
+  );
+
+  test("two calls at once both report an item that failed and a save that was rejected", () =>
+    withGateway("twocalls", async (gw) => {
+      let reads = 0;
+      gw.sim.setStatus(() => (++reads <= 6 ? { indexing_status: "processing" } : { indexing_status: "errored", error_code: "E1002", error_message: "the parser rejected it" }));
+      await gw.turn("bad", P("freeze"), R("freeze"));
+      await until(() => gw.sim.count("ingest") === 1, "the first turn was sent");
+      gw.sim.setResult("ingest", "400");
+      await gw.turn("rejected", P("ledger"), R("ledger"));
+      const replies = await Promise.all([gw.wait(), gw.wait()]);
+      for (const reply of replies) {
+        assert.deepEqual([reply.status, reply.errors.map((error) => error.code).sort()], ["failed", ["E1002", "SAVE_FAILED"]]);
+      }
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 0, 0]);
+    }, TURN_MODE)
+  );
+
+  test("an error is reported again when the caller of the first reply was gone", () =>
+    withGateway("gone", async (gw) => {
+      gw.sim.setStatus(() => ({ indexing_status: "errored", error_code: "E1002", error_message: "the parser rejected it" }));
+      await gw.turn("s", P("freeze"), R("freeze"));
+      await gw.wait(10000, { socket: { readyState: 3 } });
+      assert.deepEqual([...counts(await gw.wait(10000, { socket: { readyState: 1 } }))], ["failed", 0, 0, 1]);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 0, 0]);
+    })
+  );
+
+  test("an error is reported by the next gateway when the first one stopped during the call, and nothing polls meanwhile", () =>
+    withGateway("killed", async (gw) => {
+      gw.sim.setStatus(() => ({ indexing_status: "processing" }));
+      await gw.turn("s", P("freeze"), R("freeze"));
+      await until(async () => (await gw.ledger())[0]?.acceptedAt, "the turn was accepted");
+      const code = `const p = await import(${JSON.stringify(PLUGIN)}); const m = {}; p.default({ config: {}, on() {}, registerGatewayMethod: (n, f) => (m[n] = f) }); m["memory.awaitIngestion"]({ params: { timeoutMs: 20000 }, respond() {} });`;
+      const other = spawn(process.execPath, ["--input-type=module", "-e", code], { env: gw.env, cwd: gw.sb.workspace, stdio: "ignore" });
+      await until(() => gw.sim.count("status") >= 3, "the other gateway polls");
+      other.kill("SIGKILL");
+      await sleep(300);
+      const reads = gw.sim.count("status");
+      gw.sim.setStatus(() => ({ indexing_status: "errored", error_code: "E1002", error_message: "the parser rejected it" }));
+      await sleep(400);
+      assert.equal(gw.sim.count("status"), reads, "the engine went on polling without its gateway");
+      assert.deepEqual(counts(await gw.wait()), ["failed", 0, 0, 1]);
+    })
+  );
+
+  test("work that other sessions start after the call does not extend it", () =>
+    withGateway("busy", async (gw) => {
+      gw.sim.setStatus((id) => ({ indexing_status: id.includes(":mine:") ? "completed" : "processing" }));
+      await gw.prompt("mine", P("freeze"));
+      const wait = gw.wait(8000);
+      let more = true;
+      const others = (async () => {
+        for (let i = 0; more; i += 1) {
+          await gw.turn(`other${i}`, P(`topic ${i}`), R(`topic ${i}`));
+          await sleep(100);
+        }
+      })();
+      await sleep(600);
+      await gw.end("mine", R("freeze"));
+      const reply = await wait;
+      more = false;
+      await others;
+      assert.deepEqual(counts(reply), ["completed", 0, 1, 0]);
+    }, TURN_MODE)
+  );
+
+  test("one 429 in every round of status reads does not throw the other answers away", () =>
+    withGateway("ratelimit", async (gw) => {
+      const ids = Array.from({ length: 120 }, (_, i) => `claude-turn:session-with-a-long-name-${i}:1700000000000`);
+      const acceptedAt = new Date().toISOString();
+      await fs.writeFile(path.join(gw.sb.dataDir, "pending-ingest.json"), JSON.stringify(ids.map((id) => ({ id, database: "sim-db", collection: "", acceptedAt }))));
+      // The third status read, and every fourth after it, is a 429.
+      const { push } = gw.sim.requests;
+      gw.sim.requests.push = function (request) {
+        if (request.family === "status" && gw.sim.count("status") % 4 === 2) gw.sim.setResult("status", "429", 1);
+        return push.call(this, request);
+      };
+      assert.deepEqual(counts(await gw.wait(3000)), ["completed", 0, ids.length, 0]);
+      assert.ok(gw.sim.count("status") > 4, "the ids fitted in one round without a 429");
+    })
+  );
+
+  test("the engine dying without an answer is UNAVAILABLE at once", () =>
+    withGateway("crash", async (gw) => {
+      gw.sim.setStatus(() => ({ indexing_status: "processing" }));
+      await gw.turn("s", P("freeze"), R("freeze"));
+      await until(async () => (await gw.ledger())[0]?.acceptedAt, "the turn was accepted");
+      const bin = path.join(gw.sb.base, "broken-bin");
+      await fs.mkdir(bin);
+      await fs.writeFile(path.join(bin, "node"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      gw.env.PATH = `${bin}:${gw.env.PATH}`;
+      const reply = await gw.wait();
+      assert.equal(reply.error?.code, "UNAVAILABLE", JSON.stringify(reply));
+      assert.ok(reply.ms < 3000);
+    })
+  );
+
+  test("a retry does not undo a turn of the same session that is recorded meanwhile", () =>
+    withGateway("lane", async (gw) => {
+      gw.sim.setResult("ingest", "500", 1);
+      await gw.turn("s", P("freeze"), R("freeze"));
+      await until(() => gw.sim.count("ingest") === 1, "the first save failed");
+      gw.sim.setResult("ingest", "timeout", 1);
+      const wait = gw.wait(5000);
+      await until(() => gw.sim.count("ingest") === 2, "the retry is being sent");
+      gw.sim.setResult("ingest", "500");
+      await gw.turn("s", P("ledger"), R("ledger"));
+      const first = await wait;
+      const refused = gw.sent().length;
+      gw.sim.setResult("ingest", null);
+      const next = await gw.wait();
+      assert.deepEqual([first.completed + next.completed, next.status], [2, "completed"]);
+      assert.ok(JSON.stringify(gw.sent().slice(refused)).includes(R("ledger")), "the second turn was lost after its first try failed");
+    }, { ...TURN_MODE, slowMs: 1200 })
+  );
+
+  test("the work of a call does not grow with the sessions that are finished", () =>
+    withGateway("scale", async (gw) => {
+      await gw.turn("s", P("freeze"), R("freeze"));
+      assert.equal((await gw.wait()).status, "completed");
+      const state = await gw.sb.state();
+      const now = new Date().toISOString();
+      for (let i = 0; i < 400; i += 1) {
+        const turns = Array.from({ length: 20 }, (_, t) => ({ user: `u${t} ${"x".repeat(180)}`, assistant: `a${t} ${"y".repeat(420)}`, savedAt: now }));
+        state.sessions[`old-${i}`] = { turns, turnsUpdatedAt: now, pendingPrompt: "", updatedAt: now };
+        // As an evaluation run does: every session had its turn in this gateway process.
+        gw.shared.sessions?.add(`old-${i}`);
+      }
+      await gw.sb.writeState(state);
+      const file = path.join(gw.sb.dataDir, "state.json");
+      const { mtimeMs } = await fs.stat(file);
+      const reply = await gw.wait(60000);
+      assert.deepEqual(counts(reply), ["completed", 0, 0, 0]);
+      assert.equal((await fs.stat(file)).mtimeMs, mtimeMs, "state.json was written again");
+      assert.ok(reply.ms < 2000, `took ${reply.ms} ms`);
+    })
+  );
+});
+
+describe("capture", { concurrency: 8 }, () => {
+  test("overlapping turns of one session each follow the setting at their own prompt and keep their own prompt", () =>
+    withGateway("overlap", async (gw) => {
+      await gw.prompt("s", P("one"), "r1");
+      await gw.call("memory.setCapture", { enabled: false });
+      await gw.prompt("s", P("two"), "r2");
+      await gw.call("memory.setCapture", { enabled: true });
+      await gw.prompt("s", P("three"), "r3");
+      await gw.end("s", R("three"), "r3");
+      await gw.end("s", R("two"), "r2");
+      await gw.end("s", R("one"), "r1");
+      assert.equal((await gw.wait()).status, "completed");
+      const pairs = gw.sent().map((item) => item.user_assistant_pairs[0]);
+      assert.deepEqual(pairs.map(({ user, assistant }) => [user, assistant]).sort(), [[P("one"), R("one")], [P("three"), R("three")]]);
+    }, TURN_MODE)
+  );
+
+  test("the reply of a failed run is not saved, in particular not the previous reply with the new prompt", () =>
+    withGateway("failedrun", async (gw) => {
+      await gw.turn("s", P("freeze"), R("freeze"));
+      await gw.prompt("s", P("ledger"), "failed");
+      await gw.end("s", R("freeze"), "failed", { success: false, error: "overloaded" });
+      await gw.turn("s", P("rota"), R("rota"));
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.ok(gw.isSent(R("rota")));
+      assert.ok(!gw.isSent(P("ledger")), "the prompt of the failed run was saved");
+    })
+  );
+
+  // OpenClaw 2026.12.23 runs a plugin from a temporary copy, and makes a new one for each load.
+  test("recall and capture go on when the host removes the copy of the plugin it loaded and loads a new one", () =>
+    withGateway(
+      "gw-copies",
+      async (gw) => {
+        const loadCopy = async (name, running) => {
+          const dir = path.join(gw.sb.base, name);
+          await fs.rename(await gw.sb.install(), dir);
+          const { register, shared } = await loadPlugin(pathToFileURL(path.join(dir, "index.js")).href, running);
+          gw.load(register);
+          return { dir, shared };
+        };
+        const first = await loadCopy("first");
+        await gw.turn("s1", "What did we decide about the deploy window?", "The deploy window moved to Tuesday.");
+        assert.equal((await gw.wait()).status, "completed");
+        await until(async () => !(await gw.ledger()).length, "the first item is forgotten");
+
+        await fs.rm(first.dir, { recursive: true });
+        await gw.turn("s2", "What did we decide about the ledger ownership?", "The platform team owns the ledger.");
+        await loadCopy("second", first.shared);
+        const recalls = gw.sim.count("query");
+        await gw.turn("s3", "What did we decide about the invoice format?", "Invoices go out as PDF files.");
+        const reply = await gw.wait();
+        assert.deepEqual([reply.status, reply.completed], ["completed", 2], JSON.stringify(reply));
+        assert.ok(gw.isSent("Invoices go out as PDF files."), "a turn of the new copy is saved");
+        assert.ok(gw.isSent("The platform team owns the ledger."), "a turn that ended without a copy is saved afterwards");
+        assert.equal(gw.sim.count("query"), recalls + 1, "the new copy recalls");
+      },
+      { settings: { HYDRADB_AUTO_RECALL: "true" } }
+    ));
+
+  test("a gateway that restarts in the same process captures again; loading the plugin again does not change the setting", () =>
+    withGateway("restart", async (gw) => {
+      await gw.call("memory.setCapture", { enabled: false });
+      gw.load();
+      await gw.hooks.gateway_stop?.({ reason: "plugin replacement" }, {});
+      await gw.turn("s", P("freeze"), R("freeze"));
+      assert.equal((await gw.wait()).completed, 0, "loading the plugin again turned capture on");
+      await gw.hooks.gateway_stop?.({ reason: "gateway restarting" }, {});
+      gw.load();
+      await gw.turn("s", P("ledger"), R("ledger"));
+      assert.equal((await gw.wait()).completed, 1, "capture stayed off after a gateway restart");
+      assert.ok(gw.isSent(R("ledger")) && !gw.isSent(R("freeze")));
+    })
+  );
+});

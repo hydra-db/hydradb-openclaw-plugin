@@ -247,64 +247,80 @@ async function readPending(file) {
   }
 }
 
-// Ids HydraDB accepted and the plugin has not yet seen finish indexing, for await-completion:
-// [{ id, database, collection, acceptedAt }]. Every accepted ingest adds its ids. Most users
-// never wait for them, so an entry older than a day is dropped.
+// What the plugin was asked to save and has not yet seen finished, for scripts/lib/ingestion.mjs:
+// one entry per source id in a database and collection. Its fields:
+//   since       when the id was first asked for
+//   updatedAt   the last change. Most users never wait for their saves, so an entry unchanged for
+//               a day is dropped.
+//   acceptedAt  when HydraDB last accepted the id
+//   unsent      the newest text of the id is not accepted yet
+//   error       { code, message }: the id cannot be saved, kept until a caller was told
 const PENDING_INGEST = "pending-ingest.json";
 const PENDING_INGEST_TTL_MS = 24 * 60 * 60 * 1000;
 
-const sameEntry = (a, b) => a.id === b.id && a.database === b.database && a.collection === b.collection;
+/** The entries of one database and collection, oldest first. */
+export async function readPendingIngest(dataDir, { database, collection }) {
+  return (await readPendingIngestFile(dataDir)).filter((entry) => entry.database === database && entry.collection === collection);
+}
 
-/** The ids still waiting to finish indexing, oldest first. */
-export async function readPendingIngest(dataDir) {
+async function readPendingIngestFile(dataDir) {
   const fresh = Date.now() - PENDING_INGEST_TTL_MS;
   try {
     const parsed = JSON.parse(await fs.readFile(path.join(dataDir, PENDING_INGEST), "utf8"));
     return (Array.isArray(parsed) ? parsed : []).filter(
       (entry) =>
-        entry && typeof entry.id === "string" && typeof entry.database === "string" && typeof entry.collection === "string" && Date.parse(entry.acceptedAt) > fresh
+        entry && typeof entry.id === "string" && typeof entry.database === "string" && typeof entry.collection === "string" && Date.parse(entry.updatedAt ?? entry.acceptedAt) > fresh
     );
   } catch {
     return [];
   }
 }
 
-async function updatePendingIngest(dataDir, change) {
+/** Replace the entry of each id by `change(entry | undefined, id)`; a falsy result removes it. */
+async function updatePendingIngest(dataDir, { database, collection }, ids, change) {
   await ensureDataDir(dataDir);
   const file = path.join(dataDir, PENDING_INGEST);
-  return withLock(`${file}.lock`, { ...STATE_LOCK, what: PENDING_INGEST }, async () => {
-    const entries = await readPendingIngest(dataDir);
-    const { next, result } = change(entries);
-    if (next.length) {
-      await writeAtomically(file, JSON.stringify(next));
+  await withLock(`${file}.lock`, { ...STATE_LOCK, what: PENDING_INGEST }, async () => {
+    const entries = await readPendingIngestFile(dataDir);
+    const updatedAt = new Date().toISOString();
+    for (const id of ids) {
+      const at = entries.findIndex((entry) => entry.id === id && entry.database === database && entry.collection === collection);
+      const old = at < 0 ? undefined : entries.splice(at, 1)[0];
+      const next = change(old, id);
+      if (next) entries.push({ ...next, id, database, collection, since: next.since ?? updatedAt, updatedAt });
+    }
+    if (entries.length) {
+      await writeAtomically(file, JSON.stringify(entries));
     } else {
       await fs.rm(file, { force: true });
     }
-    return result;
   });
 }
 
-/** Record ids HydraDB just accepted. An id ingested again starts waiting again. */
-export async function addPendingIngest(dataDir, { database, collection }, ids) {
+/** Record ids whose newest text is about to be sent. */
+export async function markUnsent(dataDir, scope, ids) {
+  await updatePendingIngest(dataDir, scope, ids, (entry) => ({ ...entry, unsent: true, error: undefined }));
+}
+
+/** Record ids whose newest text HydraDB just accepted. */
+export async function markAccepted(dataDir, scope, ids) {
   const acceptedAt = new Date().toISOString();
-  const added = ids.map((id) => ({ id, database, collection, acceptedAt }));
-  await updatePendingIngest(dataDir, (entries) => ({
-    next: [...entries.filter((entry) => !added.some((item) => sameEntry(entry, item))), ...added]
-  }));
+  await updatePendingIngest(dataDir, scope, ids, (entry) => ({ since: entry?.since, acceptedAt }));
+}
+
+/** Record that an id cannot be saved. */
+export async function markRejected(dataDir, scope, id, error) {
+  await updatePendingIngest(dataDir, scope, [id], (entry) => ({ ...entry, unsent: undefined, error }));
 }
 
 /**
- * Forget ids of one database and collection that were seen finished at `seenAt`. An id accepted
- * again after that moment keeps waiting: the status read may predate its new ingest.
- * @returns {Promise<string[]>} the ids removed
+ * Forget ids. With `seenAt` (id to time), an id keeps its entry when it was asked for or accepted
+ * again after it was seen finished at that time.
  */
-export async function removePendingIngest(dataDir, { database, collection }, ids, seenAt) {
-  const done = new Set(ids);
-  return updatePendingIngest(dataDir, (entries) => {
-    const removed = entries.filter(
-      (entry) => entry.database === database && entry.collection === collection && done.has(entry.id) && Date.parse(entry.acceptedAt) <= seenAt
-    );
-    return { next: entries.filter((entry) => !removed.includes(entry)), result: removed.map((entry) => entry.id) };
+export async function forgetPendingIngest(dataDir, scope, ids, seenAt) {
+  await updatePendingIngest(dataDir, scope, ids, (entry, id) => {
+    const changed = entry?.unsent || (entry?.acceptedAt && Date.parse(entry.acceptedAt) > seenAt?.get(id));
+    return changed ? entry : null;
   });
 }
 

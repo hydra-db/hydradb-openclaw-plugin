@@ -28,7 +28,7 @@ export const HOST = Object.freeze({
   // The script the check command runs first, which must stay offline.
   check: "scripts/check-runner.mjs",
   // A JS shim the host loads instead of a hooks file, or null.
-  adapter: {"kind":"openclaw","file":"index.js","config":true,"registrations":{"before_prompt_build":"user-prompt-submit","after_tool_call":"post-tool-use","agent_end":"stop","session_start":"session-sync-hook"},"turn":["session_start","before_prompt_build","after_tool_call","agent_end"],"edit":"after_tool_call","recall":[["before_prompt_build"]]},
+  adapter: {"kind":"openclaw","file":"index.js","config":true,"registrations":{"before_prompt_build":"user-prompt-submit","after_tool_call":"post-tool-use","agent_end":"stop","session_start":"session-sync-hook","gateway_stop":null},"turn":["session_start","before_prompt_build","after_tool_call","agent_end"],"edit":"after_tool_call","recall":[["before_prompt_build"]]},
   // Live scenarios this host's own behaviour cannot pass, each with its finding id.
   known: {}
 });

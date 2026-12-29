@@ -17,12 +17,14 @@ import {
 } from "./lib/hydra-client.mjs";
 import { redactSecrets, wasRedacted } from "./lib/sanitize.mjs";
 import {
-  addPendingIngest,
   addPendingSyncPaths,
+  forgetPendingIngest,
   LockBusyError,
+  markAccepted,
+  markRejected,
+  markUnsent,
   readPendingIngest,
   readState,
-  removePendingIngest,
   selectSession,
   takePendingSyncPaths,
   withWorkspaceSyncLock,
@@ -189,9 +191,11 @@ function digest(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
 }
 
-// Every accepted ingest is recorded in pending-ingest.json, so await-completion can wait for it.
+// Every accepted ingest is recorded in pending-ingest.json, and an item the plugin deletes is
+// taken out, so scripts/lib/ingestion.mjs knows what to wait for.
 function createClient(configResult, dataDir) {
   const { config } = configResult;
+  const scope = ingestScope(config);
   return new HydraClient({
     baseUrl: config.apiBaseUrl,
     apiKey: config.apiKey,
@@ -199,7 +203,8 @@ function createClient(configResult, dataDir) {
     subTenantId: config.subTenantId,
     requestTimeoutMs: config.requestTimeoutMs,
     writeTimeoutMs: config.writeTimeoutMs,
-    onAccepted: (ids) => addPendingIngest(dataDir, ingestScope(config), ids)
+    onAccepted: (ids) => markAccepted(dataDir, scope, ids),
+    onDeleted: (ids) => forgetPendingIngest(dataDir, scope, ids)
   });
 }
 
@@ -207,20 +212,23 @@ function ingestScope(config) {
   return { database: config.tenantId || "", collection: config.subTenantId ?? "" };
 }
 
-async function getRuntime() {
+async function getRuntimeWithoutState() {
   const cwd = process.cwd();
   const dataDir = await fallbackDataDir(cwd);
   const configResult = await loadConfig(cwd, dataDir);
-  const state = await readState(dataDir);
   const client = configResult.configured ? createClient(configResult, dataDir) : null;
 
   return {
     cwd,
     dataDir,
     configResult,
-    state,
     client
   };
+}
+
+async function getRuntime() {
+  const runtime = await getRuntimeWithoutState();
+  return { ...runtime, state: await readState(runtime.dataDir) };
 }
 
 function currentSessionState(state, sessionId) {
@@ -402,35 +410,35 @@ function queuePendingCapture(session, capture) {
   }
 }
 
+async function sendPendingCapture({ client, configResult, session, pending }) {
+  await autoCaptureTurn({ client, configResult, ...pending });
+  if (pending.captureHash) {
+    session.lastCaptureHash = pending.captureHash;
+    session.lastCaptureUpdatedAt = new Date().toISOString();
+  }
+}
+
 /**
  * Flush queued turn captures oldest first, keeping failures so a stuck turn never blocks newer replies.
  * @param client object - the Hydra client wrapper
  * @param configResult object - the resolved plugin configuration
  * @param session object - the per-session state record whose queue drains
- * @return {{ id: string, message: string }[]} the captures still queued, with why they failed
  */
 async function flushPendingCaptures({ client, configResult, session }) {
   if (!Array.isArray(session.pendingCaptures) || !session.pendingCaptures.length) {
-    return [];
+    return;
   }
   const remaining = [];
-  const failures = [];
   for (const pending of session.pendingCaptures) {
     try {
-      await autoCaptureTurn({ client, configResult, ...pending });
-      if (pending.captureHash) {
-        session.lastCaptureHash = pending.captureHash;
-        session.lastCaptureUpdatedAt = new Date().toISOString();
-      }
-    } catch (error) {
+      await sendPendingCapture({ client, configResult, session, pending });
+    } catch {
       // Keep the turn queued so a transient failure retries on a later stop; the
       // queue is bounded by MAX_PENDING_CAPTURES, which evicts the oldest turns.
       remaining.push(pending);
-      failures.push({ id: pending.sourceId, message: redactSecrets(error.message) });
     }
   }
   session.pendingCaptures = remaining;
-  return failures;
 }
 
 async function handleSessionStart() {
@@ -553,29 +561,32 @@ async function handleSessionSyncHook() {
   }
 }
 
+/** A prompt as the plugin uses it: trimmed, redacted, and why capture leaves it out ("" when it does not). */
+function readPrompt(value, config) {
+  const rawPrompt = typeof value === "string" ? value.trim() : "";
+  const prompt = redactSecrets(rawPrompt).trim();
+  const skipReason = !rawPrompt
+    ? "empty-prompt"
+    : rawPrompt.startsWith("/")
+      ? "slash-command"
+      : config.ignoreMarker && rawPrompt.includes(config.ignoreMarker)
+        ? "ignore-marker"
+        : !prompt
+          ? "empty-after-redaction"
+          : "";
+  return { rawPrompt, prompt, skipReason };
+}
+
 async function handleUserPromptSubmit() {
   const input = await readStdinJson();
   const runtime = await getRuntime();
   const { client, configResult, state, dataDir } = runtime;
   const session = currentSessionState(state, input.session_id || "unknown");
-  const rawPrompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
-  const prompt = redactSecrets(rawPrompt).trim();
+  const { rawPrompt, prompt, skipReason } = readPrompt(input.prompt, configResult.config);
   const now = new Date().toISOString();
-  const isSlashCommand = rawPrompt.startsWith("/");
-  const hasIgnoreMarker = Boolean(
-    configResult.config.ignoreMarker && rawPrompt.includes(configResult.config.ignoreMarker)
-  );
+  const isSlashCommand = skipReason === "slash-command";
   // `ingestion_paused`: ingestion was paused when this turn started, so it is never saved.
-  const skipCapture = !rawPrompt || isSlashCommand || hasIgnoreMarker || !prompt || input.ingestion_paused === true;
-  const skipReason = !rawPrompt
-    ? "empty-prompt"
-    : isSlashCommand
-      ? "slash-command"
-      : hasIgnoreMarker
-        ? "ignore-marker"
-        : !prompt
-          ? "empty-after-redaction"
-          : "";
+  const skipCapture = Boolean(skipReason) || input.ingestion_paused === true;
 
   session.pendingPrompt = skipCapture ? "" : prompt;
   session.pendingPromptUpdatedAt = now;
@@ -674,6 +685,16 @@ async function handleUserPromptSubmit() {
   }
 }
 
+// The prompt of the turn that ended. A host whose turns can overlap in one session sends it with
+// the stop (`turn_prompt`); for the others it is the last prompt the session recorded.
+function turnPrompt(input, session, config) {
+  if (typeof input.turn_prompt === "string") {
+    const { prompt, skipReason } = readPrompt(input.turn_prompt, config);
+    return skipReason ? "" : prompt;
+  }
+  return typeof session.pendingPrompt === "string" ? session.pendingPrompt.trim() : "";
+}
+
 async function handleStop() {
   const input = await readStdinJson();
   const runtime = await getRuntime();
@@ -685,7 +706,7 @@ async function handleStop() {
 
   const sessionId = input.session_id || "unknown";
   const session = currentSessionState(state, sessionId);
-  const userPrompt = typeof session.pendingPrompt === "string" ? session.pendingPrompt.trim() : "";
+  const userPrompt = turnPrompt(input, session, configResult.config);
   const rawAssistantText = extractVisibleText(input.last_assistant_message);
   const assistantText = redactSecrets(rawAssistantText).trim();
   const now = new Date().toISOString();
@@ -720,18 +741,11 @@ async function handleStop() {
     savedAt: now
   });
 
-  // Persist the completed exchange before ingest so a failed API call leaves
-  // the reply on disk for retry, not only in memory.
-  await writeState(dataDir, state);
-
+  const { captureMode } = configResult.config;
+  const saves = Boolean(client) && captureMode !== "off";
+  const capturesTurn = saves && (captureMode === "turn" || captureMode === "both");
+  const upsertsSession = saves && (captureMode === "session-upsert" || captureMode === "both");
   const shouldSkipTurnCapture = userPrompt.length < 24 && assistantText.length < 24;
-  if (!client || configResult.config.captureMode === "off") {
-    return;
-  }
-
-  const capturesTurn =
-    configResult.config.captureMode === "turn" || configResult.config.captureMode === "both";
-
   if (capturesTurn && !shouldSkipTurnCapture && session.lastCaptureHash !== captureHash) {
     queuePendingCapture(session, {
       sessionId,
@@ -740,27 +754,39 @@ async function handleStop() {
       assistantText,
       captureHash
     });
-    // Persist the queued turn before any network call so a stop timeout or a
-    // killed hook still retries it on the next stop.
-    await writeState(dataDir, state);
   }
 
+  // Persist the completed exchange and its queued capture before any network call, so a failed
+  // API call, a stop timeout or a killed hook leaves them on disk for retry. This is the last step
+  // that can fail the run: a stop that fails has recorded nothing, so its host can start it again.
+  await writeState(dataDir, state);
+  if (!saves) {
+    return;
+  }
+
+  try {
+    await markUnsent(dataDir, ingestScope(configResult.config), [
+      ...(capturesTurn ? (session.pendingCaptures || []).map((pending) => pending.sourceId) : []),
+      ...(upsertsSession ? [sessionMemorySourceId(sessionId)] : [])
+    ]);
+  } catch {
+    // the saves below still run; only awaitCompletion() cannot retry them
+  }
   try {
     if (capturesTurn) {
       await flushPendingCaptures({ client, configResult, session });
     }
-
-    if (
-      configResult.config.captureMode === "session-upsert" ||
-      configResult.config.captureMode === "both"
-    ) {
+    if (upsertsSession) {
       await autoUpsertSession({ client, configResult, sessionId, session });
     }
   } catch {
     // keep the remaining pending captures so the next stop retries them
   }
-
-  await writeState(dataDir, state);
+  try {
+    await writeState(dataDir, state);
+  } catch {
+    // the queue on disk still holds what was sent; sending it again under its id is harmless
+  }
 }
 
 async function handlePostToolUse() {
@@ -792,120 +818,201 @@ async function handlePostToolUse() {
   }
 }
 
-// A status read is retried after these; any other answer is final.
-const isRetryableStatusError = (error) => error.status == null || error.status === 429 || error.status >= 500;
-// HydraDB can answer FILE_NOT_FOUND for an id it accepted a moment ago.
-const NOT_FOUND_GRACE_MS = 30000;
-const STATUS_BATCH_CHARS = 1500;
+// ---- the steps of awaitCompletion() in scripts/lib/ingestion.mjs --------------------------
+//
+// Each run is one step: it reads { op, ... } from stdin and prints one JSON line. The caller keeps
+// the time and decides what comes next. { unavailable } means HydraDB cannot be used at all.
 
-function statusBatches(ids) {
+const isRetryableError = (error) => error.status == null || error.status === 429 || error.status >= 500;
+const isRefusedKey = (error) => error.status === 401 || error.status === 403;
+
+/** The session a source id belongs to; null for a synced file or a note. */
+function sessionIdOf(sourceId) {
+  return /^claude-session:(.*):memory$/.exec(sourceId)?.[1] ?? /^claude-turn:(.*):\d+$/.exec(sourceId)?.[1] ?? null;
+}
+
+/** Every id the plugin was asked to save and has not seen finished. */
+async function listSources({ dataDir, configResult }) {
+  const entries = await readPendingIngest(dataDir, ingestScope(configResult.config));
+  return {
+    items: entries.map((entry) => ({
+      id: entry.id,
+      session: sessionIdOf(entry.id),
+      since: Date.parse(entry.since ?? entry.acceptedAt),
+      ...(entry.error ? { result: "failed", seenAt: Date.now(), ...entry.error } : {})
+    }))
+  };
+}
+
+const STATUS_BATCH_CHARS = 1500;
+const STATUS_BATCHES_AT_ONCE = 8;
+
+/** The status of each id; ids of a batch that failed with a retryable error are left out. */
+async function readStatuses(client, ids, timeoutMs) {
   const batches = [];
   for (const id of ids) {
     const last = batches.at(-1);
     if (last && last.join(",").length + id.length < STATUS_BATCH_CHARS) last.push(id);
     else batches.push([id]);
   }
-  return batches;
-}
-
-// Saves that failed and are still queued, for the sessions this host process touched only.
-async function retrySessionSaves(runtime, sessionIds) {
-  const { client, configResult, dataDir } = runtime;
-  const { captureMode } = configResult.config;
-  const errors = [];
-  for (const sessionId of sessionIds) {
-    const state = await readState(dataDir);
-    const session = state.sessions[sessionId];
-    if (!session) continue;
-    if (captureMode === "turn" || captureMode === "both") {
-      const failures = await flushPendingCaptures({ client, configResult, session });
-      errors.push(...failures.map((failure) => ({ id: failure.id, code: "SAVE_FAILED", message: failure.message })));
-    }
-    if (captureMode === "session-upsert" || captureMode === "both") {
-      try {
-        if (Array.isArray(session.turns) && session.turns.length) {
-          await autoUpsertSession({ client, configResult, sessionId, session });
-        }
-      } catch (error) {
-        errors.push({ id: sessionMemorySourceId(sessionId), code: "SAVE_FAILED", message: redactSecrets(error.message) });
+  const statuses = new Map();
+  while (batches.length) {
+    const reads = batches.splice(0, STATUS_BATCHES_AT_ONCE).map((batch) => client.ingestionStatus(batch, { timeoutMs }));
+    for (const read of await Promise.allSettled(reads)) {
+      if (read.status === "fulfilled") {
+        for (const [id, status] of read.value) statuses.set(id, status);
+      } else if (!isRetryableError(read.reason)) {
+        throw read.reason;
       }
     }
-    await writeState(dataDir, state);
   }
-  return errors;
+  return statuses;
 }
 
-// Reads { session_ids, timeout_ms, poll_ms } and prints one JSON line: { pending, completed,
-// failed, errors }, or { error, message } when it cannot check at all.
-async function handleAwaitCompletion() {
-  const input = await readStdinJson();
-  const deadline = Date.now() + Math.max(0, Number(input.timeout_ms) || 0);
-  const pollMs = Math.max(10, Number(input.poll_ms) || 1000);
-  const runtime = await getRuntime();
-  const { configResult, dataDir } = runtime;
-  if (!runtime.client) {
-    emitJson({ error: "not_configured", message: "HydraDB is not configured: set HYDRADB_API_KEY and HYDRADB_DATABASE" });
-    return;
-  }
-  const scope = ingestScope(configResult.config);
-  const sessionIds = Array.isArray(input.session_ids) ? input.session_ids.filter((id) => typeof id === "string") : [];
-  const errors = Date.now() < deadline ? await retrySessionSaves(runtime, sessionIds) : [];
-  let completed = 0;
-  let pending = 0;
+// HydraDB can answer FILE_NOT_FOUND for an id it accepted a moment ago.
+const NOT_FOUND_GRACE_MS = 30000;
 
+/** What one status read at `seenAt` says about an id: { result }, or undefined while it is in processing. */
+function judgeStatus(entry, status, seenAt) {
+  const state = status?.indexing_status;
+  const isMissing = state === "errored" && status.error_code === "FILE_NOT_FOUND";
+  if (state === "completed" && !entry) return { result: "completed" };
+  // Another call saw it finish, or the plugin deleted the item meanwhile.
+  if (!entry && (isMissing || state !== "errored")) return { result: "deleted" };
+  const age = entry ? seenAt - Date.parse(entry.acceptedAt) : 0;
+  // Accepted again after this read began, or too new for HydraDB to find it.
+  if (age < 0 || (isMissing && age < NOT_FOUND_GRACE_MS)) return undefined;
+  if (state === "completed") return { result: "completed" };
+  if (state !== "errored") return undefined;
+  return {
+    result: "failed",
+    code: status.error_code || "ERRORED",
+    message: redactSecrets(status.error_message || status.message || "indexing failed")
+  };
+}
+
+/**
+ * Read the status of `ids` every `poll_ms` until every one is finished, one has to be sent
+ * first, or `timeout_ms` has passed.
+ * @returns { settled: [{ id, seenAt, result, code, message }], unsent: [id] }
+ */
+async function pollSources({ dataDir, configResult }, input) {
+  const deadline = Date.now() + input.timeout_ms;
+  const host = process.ppid;
+  const settled = [];
+  let open = input.ids;
   for (;;) {
-    const waiting = (await readPendingIngest(dataDir)).filter(
-      (entry) => entry.database === scope.database && entry.collection === scope.collection
+    const entries = new Map((await readPendingIngest(dataDir, ingestScope(configResult.config))).map((entry) => [entry.id, entry]));
+    const seenAt = Date.now();
+    const settle = (results) => {
+      settled.push(...results.map((result) => ({ seenAt, ...result })));
+      open = open.filter((id) => !results.some((result) => result.id === id));
+    };
+    settle(open.filter((id) => entries.get(id)?.error).map((id) => ({ id, result: "failed", ...entries.get(id).error })));
+    const unsent = open.filter((id) => entries.get(id)?.unsent);
+    if (unsent.length || !open.length) return { settled, unsent };
+
+    // A fresh client each round: one that failed to connect fails every later call at once.
+    const timeoutMs = Math.max(1000, Math.min(configResult.config.requestTimeoutMs, deadline - seenAt));
+    let statuses;
+    try {
+      statuses = await readStatuses(createClient(configResult, dataDir), open, timeoutMs);
+    } catch (error) {
+      // HydraDB refuses to answer for this database: the key, or a database that does not exist.
+      return { unavailable: redactSecrets(error.message) };
+    }
+    settle(
+      open
+        .filter((id) => statuses.has(id))
+        .map((id) => ({ id, ...judgeStatus(entries.get(id), statuses.get(id), seenAt) }))
+        .filter((verdict) => verdict.result)
     );
     const left = deadline - Date.now();
-    if (!waiting.length || left <= 0) {
-      pending = waiting.length;
-      break;
-    }
-    const seenAt = Date.now();
-    // A fresh client each round: one that failed to connect fails every later call at once.
-    const client = createClient(configResult, dataDir);
-    const statuses = new Map();
+    // When the host process is gone, nobody reads the answer.
+    if (!open.length || left <= 0 || process.ppid !== host) return { settled, unsent: [] };
+    await sleep(Math.min(input.poll_ms, left));
+  }
+}
+
+/** Send a queued turn or a session's current transcript. */
+async function sendSource({ client, configResult, state }, sessionId, id) {
+  const session = state.sessions[sessionId];
+  const pending = session?.pendingCaptures?.find((capture) => capture.sourceId === id);
+  if (pending) {
+    await sendPendingCapture({ client, configResult, session, pending });
+    session.pendingCaptures = session.pendingCaptures.filter((capture) => capture !== pending);
+    return;
+  }
+  const isTranscript = id === sessionMemorySourceId(sessionId) && session?.turns?.length;
+  if (isTranscript && (await autoUpsertSession({ client, configResult, sessionId, session }))) return;
+  // Its text was sent before, or is not kept here any more. The next status read tells.
+  await client.accepted({ acceptedIds: [id] });
+}
+
+/**
+ * Send the ids of one session that are still unsent.
+ * @returns { retry: [{ id, message }] } the ids that failed and can be tried again. An id HydraDB
+ *   rejected for good keeps its error in pending-ingest.json.
+ */
+async function saveSources({ client, dataDir, configResult }, { session_id: sessionId, ids }) {
+  const scope = ingestScope(configResult.config);
+  const unsent = new Set((await readPendingIngest(dataDir, scope)).filter((entry) => entry.unsent).map((entry) => entry.id));
+  const state = await readState(dataDir);
+  const before = JSON.stringify(state.sessions[sessionId]);
+  const retry = [];
+  let unavailable;
+  for (const id of ids.filter((candidate) => unsent.has(candidate))) {
     try {
-      for (const batch of statusBatches(waiting.map((entry) => entry.id))) {
-        const timeoutMs = Math.max(1000, Math.min(configResult.config.requestTimeoutMs, deadline - Date.now()));
-        for (const [id, status] of await client.ingestionStatus(batch, { timeoutMs })) statuses.set(id, status);
-      }
+      await sendSource({ client, configResult, state }, sessionId, id);
     } catch (error) {
-      if (error.status === 401 || error.status === 403) {
-        emitJson({ error: "unauthorized", message: redactSecrets(error.message) });
-        return;
-      }
-      if (!isRetryableStatusError(error)) {
-        errors.push(...waiting.map((entry) => ({ id: entry.id, code: `HTTP_${error.status}`, message: redactSecrets(error.message) })));
+      const message = redactSecrets(error.message);
+      if (isRefusedKey(error)) {
+        unavailable = message;
         break;
       }
-      await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())));
-      continue;
-    }
-
-    const done = [];
-    const failed = new Map();
-    for (const entry of waiting) {
-      const status = statuses.get(entry.id);
-      if (status?.indexing_status === "completed") {
-        done.push(entry.id);
-      } else if (status?.indexing_status === "errored") {
-        const fresh = status.error_code === "FILE_NOT_FOUND" && seenAt - Date.parse(entry.acceptedAt) < NOT_FOUND_GRACE_MS;
-        if (!fresh) failed.set(entry.id, { id: entry.id, code: status.error_code || "ERRORED", message: redactSecrets(status.error_message || status.message || "indexing failed") });
+      if (isRetryableError(error)) {
+        retry.push({ id, message });
+        continue;
       }
-    }
-    const removed = await removePendingIngest(dataDir, scope, [...done, ...failed.keys()], seenAt);
-    for (const id of removed) {
-      if (failed.has(id)) errors.push(failed.get(id));
-      else completed += 1;
-    }
-    if (removed.length < waiting.length) {
-      await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())));
+      // Rejected for good: it is reported once and not sent again.
+      await markRejected(dataDir, scope, id, { code: "SAVE_FAILED", message });
+      const session = state.sessions[sessionId];
+      session.pendingCaptures = session.pendingCaptures?.filter((capture) => capture.sourceId !== id);
     }
   }
+  if (JSON.stringify(state.sessions[sessionId]) !== before) {
+    await writeState(dataDir, state);
+  }
+  return unavailable ? { unavailable } : { retry };
+}
 
-  emitJson({ pending, completed, failed: errors.length, errors });
+/** Sync the workspace after a sync failed. */
+async function resyncWorkspace(runtime) {
+  const summary = await syncWorkspaceLocked(runtime, {}, { waitMs: HOOK_SYNC_WAIT_MS });
+  return summary.errors.length ? { failure: { message: redactSecrets(summary.errors.join(" | ")) } } : {};
+}
+
+/** Forget ids whose result a caller was told. */
+async function forgetSources({ dataDir, configResult }, { items }) {
+  await forgetPendingIngest(dataDir, ingestScope(configResult.config), items.map((item) => item.id), new Map(items.map((item) => [item.id, item.seenAt])));
+  return {};
+}
+
+const INGESTION_STEPS = { list: listSources, poll: pollSources, save: saveSources, sync: resyncWorkspace, forget: forgetSources };
+
+async function handleIngestion() {
+  const input = await readStdinJson();
+  const runtime = await getRuntimeWithoutState();
+  if (!runtime.client) {
+    emitJson({ unavailable: "HydraDB is not configured: set HYDRADB_API_KEY and HYDRADB_DATABASE" });
+    return;
+  }
+  try {
+    emitJson(await INGESTION_STEPS[input.op](runtime, input));
+  } catch (error) {
+    const message = redactSecrets(error.message);
+    emitJson(isRefusedKey(error) ? { unavailable: message } : { failure: { message, final: !isRetryableError(error) } });
+  }
 }
 
 function usage() {
@@ -923,7 +1030,7 @@ function usage() {
       "  node scripts/plugin.mjs ingest --session [--json] [id]       (upsert session)",
       "  node scripts/plugin.mjs doctor [--json]",
       "  node scripts/plugin.mjs last-recall [--json]",
-      "  node scripts/plugin.mjs await-completion                     (stdin: { session_ids, timeout_ms })",
+      "  node scripts/plugin.mjs ingestion                            (one step of scripts/lib/ingestion.mjs, from stdin)",
       "",
       "  Deprecated aliases (still work, one warning): search|recall -> query,",
       "  status -> doctor, remember|save-session|sync-workspace|reindex -> ingest"
@@ -1277,8 +1384,8 @@ async function main() {
     case "last-recall":
       await handleLastRecall(args);
       return;
-    case "await-completion":
-      await handleAwaitCompletion();
+    case "ingestion":
+      await handleIngestion();
       return;
     // Deprecated aliases - still fully functional (warned above).
     case "status":
