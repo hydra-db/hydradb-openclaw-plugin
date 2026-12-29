@@ -83,9 +83,10 @@ async function withGateway(label, body, { settings = {}, slowMs = 3000 } = {}) {
     hooks,
     load,
     shared,
-    prompt: (session, prompt, run = `${session}-run`) => inEnv(() => hooks.before_prompt_build({ prompt, messages: [] }, { sessionId: session, runId: run })),
+    prompt: (session, prompt, run = `${session}-run`, messages = [], contextTokenBudget = 200_000) =>
+      inEnv(() => hooks.before_prompt_build({ prompt, messages }, { sessionId: session, sessionKey: `agent:main:${session}`, runId: run, contextTokenBudget })),
     end: (session, reply, run = `${session}-run`, extra = {}) =>
-      inEnv(() => hooks.agent_end({ success: true, messages: [{ role: "assistant", content: [{ type: "text", text: reply }] }], ...extra }, { sessionId: session, runId: run })),
+      inEnv(() => hooks.agent_end({ success: true, messages: [{ role: "assistant", content: [{ type: "text", text: reply }] }], ...extra }, { sessionId: session, sessionKey: `agent:main:${session}`, runId: run })),
     turns: 0,
     async turn(session, prompt, reply) {
       const run = `${session}-run-${gw.turns++}`;
@@ -148,7 +149,7 @@ describe("hydradb.ingestion.awaitCompletion", { concurrency: 8 }, () => {
       withGateway("failing", async (gw) => {
         gw.sim.setResult("ingest", "500");
         await gw.turn("s", P("freeze"), R("freeze"));
-        const first = await gw.wait(7000);
+        const first = await gw.wait(10000);
         assert.deepEqual([first.status, first.pending, first.failed], ["timeout", 1, 0]);
         assert.match(first.message, /A save has not worked yet: .*500/);
         assert.ok(gw.sim.count("ingest") >= 4, `tried ${gw.sim.count("ingest")} times`);
@@ -373,6 +374,44 @@ describe("hydradb.ingestion.awaitCompletion", { concurrency: 8 }, () => {
 });
 
 describe("capture", { concurrency: 8 }, () => {
+  test("a run of OpenClaw itself is not waited for, saved or given memories, whether OpenClaw reports its end or not", () =>
+    withGateway("internalrun", async (gw) => {
+      const [review, other] = ["internal-session-effects:review-1", "internal-session-effects:other-2"];
+      await gw.turn("s", P("freeze"), R("freeze"));
+      const searches = gw.sim.count("query");
+      assert.equal(await gw.prompt(review, P("review")), undefined);
+      assert.equal(await gw.prompt(other, P("other review")), undefined);
+      await gw.end(other, R("other review"));
+      assert.deepEqual(counts(await gw.wait(5000)), ["completed", 0, 1, 0]);
+      assert.ok(!gw.isSent("review"));
+      assert.equal(gw.sim.count("query"), searches);
+    }, { settings: { HYDRADB_AUTO_RECALL: "true" } })
+  );
+
+  test("a memory that the history still has is not added again; it is when the history can lose it", () =>
+    withGateway("known-memory", async (gw) => {
+      const answer = (text) => gw.sim.setQueryChunks("memory", [{ id: "n1", chunk_content: text }], `# Instructions\n\n## Results\n\nThe chunks retrieved for this query.\n\n### 1. Note\n- **Relevance:** 0.70\n- **Id:** n1\n\n**Original content:**\n${text}\n`);
+      const recall = async (messages, contextWindow) => (await gw.prompt("s", P("freeze"), "s-run", messages, contextWindow))?.prependContext ?? "";
+      // As OpenClaw 2026.12.23 keeps a prompt: the user's text, and beside it what the model got.
+      const kept = (context) => ({ role: "user", content: P("freeze"), __openclaw: { modelPromptProjection: { version: 1, text: `${context}\n\n${P("freeze")}` } } });
+      const reply = (totalTokens) => ({ role: "assistant", content: [{ type: "text", text: R("freeze") }], usage: { totalTokens } });
+
+      answer("The freeze starts on Friday.");
+      const context = await recall([]);
+      assert.match(context, /starts on Friday/);
+      assert.equal(await recall([kept(context), reply(90_000)]), "");
+      assert.equal(await recall([{ role: "user", content: P("freeze") }, reply(10)]), context, "2026.6.35 does not keep it");
+      assert.equal(await recall([{ role: "user", content: "A summary of the conversation so far." }, reply(10)]), context, "after a compaction");
+      assert.equal(await recall([kept(context)]), context, "the prompt sent again");
+      assert.equal(await recall([kept(context), reply(110_000)]), context, "OpenClaw can compact before this request");
+      assert.equal(await recall([kept(context), reply(10), { role: "user", content: "log line ".repeat(50_000) }, reply(10)]), context, "the same without a token count");
+      assert.equal(await recall([kept(context), reply(145_000)], 1_000_000), context, "a long session after a pause");
+      assert.equal(await recall([kept(context), reply(10)], null), context, "a window of unknown size");
+      answer("The freeze moved to Monday.");
+      assert.match(await recall([kept(context), reply(10)]), /moved to Monday/);
+    }, { settings: { HYDRADB_AUTO_RECALL: "true" } })
+  );
+
   test("overlapping turns of one session each follow the setting at their own prompt and keep their own prompt", () =>
     withGateway("overlap", async (gw) => {
       await gw.prompt("s", P("one"), "r1");

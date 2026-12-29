@@ -57,6 +57,12 @@ function parseContext(out) {
   return ""
 }
 
+/**
+ * Whether a run is one OpenClaw started for itself, for example to review a long conversation for
+ * skills. It is not a turn of the user, and OpenClaw does not always report its end.
+ */
+const isInternalRun = (ctx) => /^agent:[^:]+:internal-session-effects:/i.test(ctx?.sessionKey ?? "")
+
 /** Find the last assistant-authored message object in a message list. */
 function lastAssistantMessage(messages = []) {
   if (!Array.isArray(messages)) return null
@@ -65,6 +71,26 @@ function lastAssistantMessage(messages = []) {
     if ((m?.role ?? m?.source?.kind) === "assistant") return m
   }
   return null
+}
+
+/**
+ * The recalled text of earlier turns that the model gets again with `prompt`. OpenClaw 2026.12.23
+ * keeps what a plugin adds to a prompt in the session's history, beside the user's own text, until a
+ * compaction. 2026.6.35 does not, so there it is "".
+ *
+ * OpenClaw can shorten the history after this hook, before it sends the request: when the request
+ * fills 75% to 85% of the context window, and in a session of 150,000 tokens that was idle. So it is
+ * "" as well when the history is not far below that, or when the size of the window is not known.
+ */
+function earlierContext(messages, prompt, contextWindow) {
+  if (!Array.isArray(messages)) return ""
+  // A retry can have its own prompt as the last message, so only turns with a reply count.
+  const lastReply = messages.findLastIndex((m) => m?.role === "assistant")
+  const texts = messages.slice(0, lastReply + 1).map((m) => m?.__openclaw?.modelPromptProjection?.text ?? JSON.stringify(m?.content ?? ""))
+  // The model's own count, or about 4 bytes per token when it gives none.
+  const tokens = Math.max(messages[lastReply]?.usage?.totalTokens ?? 0, Buffer.byteLength(texts.join("") + prompt) / 4)
+  if (!(tokens < Math.min(contextWindow / 2, 140_000))) return ""
+  return texts.flatMap((text) => text.match(/<hydradb-context>[\s\S]*?<\/hydradb-context>/g) ?? []).join("\n")
 }
 
 /**
@@ -95,10 +121,15 @@ export default function hydradb(api) {
 
   api.on("before_prompt_build", async (event, ctx) => {
     const prompt = event?.prompt ?? ""
-    if (!prompt) return undefined
+    if (!prompt || isInternalRun(ctx)) return undefined
     const sessionId = ctx?.sessionId ?? ctx?.runId ?? "openclaw"
     const ingested = ingestion.startTurn({ sessionId, runId: ctx?.runId, prompt })
-    const input = { session_id: sessionId, prompt, ...(ingested ? {} : { ingestion_paused: true }) }
+    const input = {
+      session_id: sessionId,
+      prompt,
+      earlier_context: earlierContext(event?.messages, prompt, ctx?.contextTokenBudget),
+      ...(ingested ? {} : { ingestion_paused: true }),
+    }
     const recalled = parseContext(
       await engine.run("user-prompt-submit", JSON.stringify(input), {
         lane: turnLane(sessionId),
@@ -117,6 +148,7 @@ export default function hydradb(api) {
   })
 
   api.on("agent_end", async (event, ctx) => {
+    if (isInternalRun(ctx)) return
     // Resolve the session id as before_prompt_build does (sessionId then runId)
     // so the save targets the session holding the pending prompt.
     const sessionId = ctx?.sessionId ?? event?.sessionId ?? ctx?.runId ?? event?.runId ?? "openclaw"

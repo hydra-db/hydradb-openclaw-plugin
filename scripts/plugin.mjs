@@ -599,7 +599,8 @@ async function handleUserPromptSubmit() {
     memory: recall.memory,
     knowledge: recall.knowledge,
     errors: recall.errors,
-    maxContextChars: configResult.config.maxContextChars
+    maxContextChars: configResult.config.maxContextChars,
+    earlierContext: input.earlier_context
   });
 
   state.lastRecall = {

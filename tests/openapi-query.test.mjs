@@ -185,6 +185,88 @@ test("a long user message is not repeated by llm_prompt", async () => {
   assert.match(context, /\*\*Original content:\*\*\nhi/);
 });
 
+// An answer with HydraDB's section text, for results given as { id: text }.
+const RESULTS = "## Results\n\nThe chunks retrieved for this query, ranked by relevance to it. Cite them by number, e.g. [1].\n\n";
+const found = (results, relevance = 0.7) => ({
+  chunks: Object.entries(results).map(([id, text]) => ({ id, chunk_content: text })),
+  llm_prompt: `${HEAD}${RESULTS}${Object.entries(results).map(([id, text], i) => `### ${i + 1}. ${id}\n- **Relevance:** ${relevance.toFixed(2)} · **Type:** memory\n- **Id:** ${id} · **Last updated:** 2026-12-29T18:59:0${i}.1Z\n\n**Original content:**\n${text}\n`).join("\n---\n\n")}`
+});
+
+test("a result that an earlier block of the conversation has is not added again", async () => {
+  const train = "Trains leave on Thursdays.\nDana owns the train.";
+  const earlierContext = [await promptBlock(found({ train, freeze: "Freeze starts on Friday." })), await promptBlock(found({ rota: "Lee has the rota." }))].join("\n");
+  const context = await promptBlock(found({ rollback: "Rollbacks need two people.", freeze: "Freeze starts on Friday.", train }, 0.4), { earlierContext });
+  assert.match(context, /=== MEMORY CONTEXT ===\nResults and facts that are in an earlier hydradb-context block[\s\S]*### 1\. rollback[\s\S]*Rollbacks need two people\./);
+  assert.doesNotMatch(context, /Trains leave|Freeze starts|### [23]\. /);
+  assert.equal(await promptBlock(found({ train }), { earlierContext }), "");
+  assert.equal(await promptBlock(found({ rota: "Lee has the rota." }), { earlierContext }), "");
+  assert.equal(await promptBlock(found({ train }), { earlierContext: "" }), await promptBlock(found({ train })));
+});
+
+test("a result with other text or from another source is added whole", async () => {
+  const earlierContext = await promptBlock(found({ alice: "name: Alice\nrole: admin", bob: "name: Bob\nrole: viewer", "prod.env": "PORT=8080" }));
+  for (const results of [{ alice: "name: Alice\nrole: viewer" }, { "staging.env": "PORT=8080" }, { alice: "name: Alice\nrole: admin\nsince: May" }]) {
+    assert.equal(await promptBlock(found(results), { earlierContext }), await promptBlock(found(results)));
+  }
+  const long = found({ long: "the team verified this step. ".repeat(100) });
+  const cut = await promptBlock(long, { maxContextChars: 900 });
+  assert.equal(await promptBlock(long, { earlierContext: cut }), await promptBlock(long));
+});
+
+test("headings in stored text do not split a result", async () => {
+  const doc = (day) => `Intro.\n## Results\nWe found X.\n## Sources\n- thread ${day}\n\n### 2. Create user\n- **Type:** POST\n\n## Related facts\n\n- one`;
+  const earlierContext = await promptBlock(found({ doc: doc("A") }));
+  assert.equal(await promptBlock(found({ doc: doc("A") }), { earlierContext }), "");
+  assert.equal(await promptBlock(found({ doc: doc("B") }), { earlierContext }), await promptBlock(found({ doc: doc("B") })));
+});
+
+test("a part of the answer that is not recognised is never lost", async () => {
+  const freeze = "Freeze starts on Friday.";
+  const sources = "\n## Sources\n\nThe documents the results above came from, each listed once.\n\n1. **freeze** (memory, id: freeze) · updated 2026-12-29\n";
+  const withSources = (text) => ({ ...found({ freeze }), llm_prompt: found({ freeze }).llm_prompt + sources + text });
+  const earlierContext = await promptBlock(withSources(""));
+  assert.equal(await promptBlock(withSources(""), { earlierContext }), "");
+  assert.match(await promptBlock(withSources("\nThe codeword is HERON-77.\n"), { earlierContext }), /HERON-77/);
+  for (const start of ["### 1. rota\n- **Relevance:** -0.05\n", "### R1. rota\n"]) {
+    const { chunks, llm_prompt } = found({ freeze });
+    const other = `${start}\n**Original content:**\nLee has the rota.\n\n---\n\n`;
+    assert.match(await promptBlock({ chunks, llm_prompt: llm_prompt.replace("### 1. freeze", `${other}### 2. freeze`) }, { earlierContext }), /Lee has the rota/, start);
+  }
+});
+
+test("a session memory whose turn count alone changed is not added again", async () => {
+  const session = (turns) => `# OpenClaw session\n\nsession_id: s1\nturn_count: ${turns}\n\n## Turn 1\n\n### User\nThe codeword is heron.`;
+  const earlierContext = await promptBlock(found({ s1: session(1) }));
+  assert.equal(await promptBlock(found({ s1: session(12) }), { earlierContext }), "");
+  assert.match(await promptBlock(found({ s1: `${session(2)}\n\n## Turn 2\n\n### User\nAnd the backup is otter.` }), { earlierContext }), /heron[\s\S]*otter/);
+});
+
+test("a fact is not added again with another label, relevance or citation", async () => {
+  const facts = (...lines) => ({ chunks: [], llm_prompt: `${HEAD}## Related facts\n\nFacts from the knowledge graph that connect entities in the results.\n\n${lines.join("\n")}` });
+  const earlierContext = await promptBlock(facts('- [P1] **Ana** -joined→ **Atlas** (relevance 0.40) [1][2]\n  - evidence: "Ana joined Atlas."'));
+  const again = '- [P2] **Ana** -joined→ **Atlas** (relevance 0.10) [3]\n  - evidence: "Ana joined Atlas."';
+  assert.equal(await promptBlock(facts(again), { earlierContext }), "");
+  const context = await promptBlock(facts(again, "- [P3] **Ana** -leads→ **Atlas** (relevance 0.05)"), { earlierContext });
+  assert.match(context, /## Related facts\n[\s\S]*leads/);
+  assert.doesNotMatch(context, /joined/);
+  assert.match(await promptBlock(facts('- [P1] **Ana** -joined→ **Atlas**\n  - evidence: "Ana came back in May."'), { earlierContext }), /came back in May/);
+});
+
+test("an answer computed for this query and a warning stay when every result is known", async () => {
+  const earlierContext = await promptBlock(found({ freeze: "Freeze starts on Friday." }));
+  for (const section of ["## Table query\n\n| total |\n| --- |\n| 7 |", "## Code search\n\nAnswers from searching the connected code repositories.\n\nSee deploy.go."]) {
+    const { chunks, llm_prompt } = found({ freeze: "Freeze starts on Friday." });
+    assert.ok((await promptBlock({ chunks, llm_prompt: `${llm_prompt}\n${section}` }, { earlierContext })).includes(section), section);
+    assert.ok((await promptBlock({ chunks: [], llm_prompt: `${HEAD}${section}` }, { earlierContext })).includes(section), section);
+  }
+  const { chunks, llm_prompt } = found({ freeze: "Freeze starts on Friday." });
+  const table = "| total |\n| --- |\n| 7 |\n\n";
+  assert.ok((await promptBlock({ chunks, llm_prompt: llm_prompt.replace(HEAD, HEAD + table) }, { earlierContext })).includes(table), "a table before the results");
+  const context = await promptBlock({ ...found({ freeze: "Freeze starts on Friday." }), warnings: [{ code: "PARTIAL" }] }, { earlierContext });
+  assert.match(context, /PARTIAL/);
+  assert.doesNotMatch(context, /Freeze/);
+});
+
 test("recall keeps SDK error handling and timeout cancellation", async () => {
   let calls = 0;
   const failing = new HydraClient({ apiKey: "test", tenantId: "db", fetch: async () => {
