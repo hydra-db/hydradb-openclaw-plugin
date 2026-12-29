@@ -81,19 +81,10 @@ function relationsForChunk(result, chunk) {
   ).filter(Boolean);
 }
 
-function hasResults(result) {
-  return Boolean(
-    result?.chunks?.length ||
-      result?.queryPaths?.length ||
-      result?.graphContext?.queryPathsDetailed?.length ||
-      result?.tabularData != null
-  );
-}
-
-// HydraDB sends an llm_prompt for a search that found nothing too ("No results found for this
-// query."), which is not worth a place in the prompt.
+// HydraDB sends an llm_prompt for a search that found nothing too, which is not worth a place in
+// the prompt. The sentence can also be part of a stored text, so it counts only without chunks.
 function usesServerPrompt(result) {
-  return Boolean(result?.llmPrompt) && hasResults(result);
+  return Boolean(result?.llmPrompt) && (result.chunks.length > 0 || !/^No results found for this query\.$/m.test(result.llmPrompt));
 }
 
 // The text of one result set, under the MEMORY/KNOWLEDGE label the plugin needs to keep two of
@@ -107,7 +98,9 @@ export function buildContextString(label, result) {
 
   // Put warnings and table data ahead of prose so a long recall cannot hide
   // them. Bound each extension independently as well as the whole block.
-  for (const [title, value] of [["WARNINGS", result?.warnings], ["TABLE DATA", result?.tabularData]]) {
+  // HydraDB's own rendering has the whole table.
+  const tableData = usesServerPrompt(result) ? null : result?.tabularData;
+  for (const [title, value] of [["WARNINGS", result?.warnings], ["TABLE DATA", tableData]]) {
     if (value == null || (Array.isArray(value) && !value.length)) continue;
     const rendered = JSON.stringify(value);
     const limit = 700;
@@ -194,15 +187,33 @@ const RENDERED_BLOCK_CHARS = 7000;
 // The marker for a block cut at its limit: what it left out, counting the chunks whose header fell
 // in the cut part ("Chunk N" from buildContextString, "### N. title" and its details from HydraDB).
 function blockCutMarker(omitted) {
-  const hidden = (omitted.match(/^(?:Chunk \d+$|### R?\d+\. .*\n- \*\*)/gm) || []).length;
+  const hidden = (omitted.match(/^(?:Chunk \d+$|### R?\d+\. .*\n- \*\*(?:Relevance|Linked from|Collection|Type|Id):)/gm) || []).length;
   const results = hidden ? `, ${hidden} more result${hidden === 1 ? "" : "s"} not shown` : "";
   return `[truncated: ${omitted.length} more characters${results}; query HydraDB for the rest]`;
 }
 
+// Cut the sections to `limit` characters together. Each may use half, and what one leaves the
+// other gets, so a long memory result cannot push out the knowledge.
+function fitSections(sections, limit) {
+  const separator = "\n\n";
+  const room = limit - separator.length * (sections.length - 1);
+  const shortest = Math.min(...sections.map((section) => section.length));
+  const share = sections.length > 1 ? Math.max(Math.floor(room / 2), room - shortest) : room;
+  return sections.map((section) => truncateMarked(section, share, blockCutMarker)).join(separator);
+}
+
 export function buildHydraContextBlock({ query, memory, knowledge, errors, maxContextChars }) {
   const sections = [["MEMORY", memory], ["KNOWLEDGE", knowledge]]
-    .filter(([, result]) => hasResults(result) || result?.warnings?.length)
-    .map(([label, result]) => buildContextString(label, result))
+    .filter(([, result]) =>
+      usesServerPrompt(result) ||
+      result?.chunks?.length ||
+      result?.queryPaths?.length ||
+      result?.graphContext?.queryPathsDetailed?.length ||
+      result?.tabularData != null ||
+      result?.warnings?.length
+    )
+    // Stored text that holds the block's own tag must not close the block.
+    .map(([label, result]) => buildContextString(label, result).replace(/<(?=\/?hydradb-context>)/gi, "<\u200b"))
     .filter(Boolean);
 
   if (!sections.length && !(errors || []).length) {
@@ -224,7 +235,7 @@ export function buildHydraContextBlock({ query, memory, knowledge, errors, maxCo
   const footer = "</hydradb-context>";
   const limit = maxContextChars ?? (usesServerPrompt(memory) || usesServerPrompt(knowledge) ? Infinity : RENDERED_BLOCK_CHARS);
   const maxBodyChars = Math.max(256, limit - lines.join("\n").length - footer.length - 2);
-  lines.push(truncateMarked(sections.join("\n\n"), maxBodyChars, blockCutMarker));
+  lines.push(fitSections(sections, maxBodyChars));
   lines.push(footer);
   return lines.join("\n");
 }

@@ -1,5 +1,5 @@
 import { createHydraWrapper, classifyIngestion } from "./hydra/index.mjs";
-import { chunkCutMarker, redactSecrets, splitAppKnowledgeEnvelope, truncateMarked, unwrapAppKnowledgeEnvelope } from "./sanitize.mjs";
+import { chunkCutMarker, normalizeText, redactSecrets, truncateMarked, unwrapAppKnowledgeEnvelope } from "./sanitize.mjs";
 
 const DEFAULT_API_BASE = "https://api.hydradb.com";
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
@@ -389,18 +389,37 @@ function normalizeChunk(chunk) {
   };
 }
 
-// HydraDB's own Markdown rendering of the whole result, made to be put in a prompt as it is. It
-// prints each chunk's stored text, so a synced workspace file shows up as its JSON envelope; put
-// the file's text there instead, as chunk recall does.
-function normalizeLlmPrompt(response, rawChunks) {
-  let prompt = typeof response?.llm_prompt === "string" ? response.llm_prompt.trim() : "";
-  for (const chunk of prompt ? rawChunks : []) {
-    const parts = splitAppKnowledgeEnvelope(chunk?.chunk_content);
-    if (parts) {
-      prompt = prompt.replaceAll(parts.envelope, () => parts.prose);
-    }
+// The text of a file this plugin synced, from the one-line JSON envelope HydraDB stores it in. Any
+// other line comes back as it is: a user's own JSON must keep all its fields.
+function unwrapWorkspaceFile(line) {
+  try {
+    const { url, content } = JSON.parse(line);
+    return url.startsWith("hydradb://workspace/") && content.text.trim() ? content.text : line;
+  } catch {
+    return line;
   }
-  return redactSecrets(prompt);
+}
+
+// HydraDB's own Markdown rendering of the whole result, made to be put in a prompt as it is.
+function normalizeLlmPrompt(response) {
+  if (typeof response?.llm_prompt !== "string") {
+    return "";
+  }
+  // A table column named like a credential is redacted by that name, which only the structured
+  // table has, so such a result keeps the text rendered from it.
+  const records = response.tabular_data?.records;
+  if (Array.isArray(records) && records.some((record) => Object.keys(record || {}).some(isCredentialKey))) {
+    return "";
+  }
+  return normalizeText(response.llm_prompt)
+    .trim()
+    // The user's message is in the prompt already; do not repeat a long one here.
+    .replace(/^(This is the response markdown for the query: .{400}).+$/m, "$1...")
+    .replace(/^\{.*"hydradb:\/\/workspace\/.*\}$/gm, unwrapWorkspaceFile)
+    // One heading at a time, so that a private key cut off in one result cannot take the next ones with it.
+    .split(/^(?=#{2,3} )/m)
+    .map(redactSecrets)
+    .join("");
 }
 
 // Reads the historical snake_case retrieval shape. Its input already arrives
@@ -409,9 +428,12 @@ function normalizeLlmPrompt(response, rawChunks) {
 // the check/golden fixtures are authored snake_case. The polymorphic normalizer
 // is otherwise kept verbatim - it still tolerates the many v1 field spellings.
 export function normalizeRetrievalResponse(response) {
-  const found = response?.chunks || response?.results || response?.context;
-  const rawChunks = Array.isArray(found) ? found : [];
-  const chunks = rawChunks.map((chunk) => normalizeChunk(chunk)).filter((chunk) => chunk.text);
+  const rawChunks = response?.chunks || response?.results || response?.context || [];
+  const chunks = Array.isArray(rawChunks)
+    ? rawChunks
+        .map((chunk) => normalizeChunk(chunk))
+        .filter((chunk) => chunk.text)
+    : [];
 
   const graphContext = {
     queryPathsDetailed: extractDetailedQueryPaths(response),
@@ -426,7 +448,7 @@ export function normalizeRetrievalResponse(response) {
 
   return {
     chunks,
-    llmPrompt: normalizeLlmPrompt(response, rawChunks),
+    llmPrompt: normalizeLlmPrompt(response),
     ...(response?.tabular_data != null ? { tabularData: redactStructured(response.tabular_data) } : {}),
     ...(response?.temporal_facts != null ? { temporalFacts: redactStructured(response.temporal_facts) } : {}),
     ...(response?.warnings != null ? { warnings: redactStructured(response.warnings) } : {}),

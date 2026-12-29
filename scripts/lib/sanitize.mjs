@@ -532,19 +532,9 @@ export function unwrapAppKnowledgeEnvelope(text) {
     return "";
   }
 
-  const parts = splitAppKnowledgeEnvelope(text);
-  if (!parts) {
-    return text;
-  }
-  return parts.trailing ? `${parts.prose}\n\n${parts.trailing}` : parts.prose;
-}
-
-// The envelope a chunk's text opens with, as the exact JSON string, the prose inside it, and the
-// text after it. Null when the text does not open with one of our envelopes.
-export function splitAppKnowledgeEnvelope(text) {
-  const trimmed = typeof text === "string" ? text.trim() : "";
+  const trimmed = text.trim();
   if (!trimmed.startsWith("{") || !trimmed.includes('"content"')) {
-    return null;
+    return text;
   }
 
   // Recall may append graph enrichment after the envelope ("\n\nExtra context:
@@ -571,18 +561,27 @@ export function splitAppKnowledgeEnvelope(text) {
     }
   }
   if (end === -1) {
-    return null;
+    return text;
   }
 
-  const envelope = trimmed.slice(0, end);
   let parsed;
   try {
-    parsed = JSON.parse(envelope);
+    parsed = JSON.parse(trimmed.slice(0, end));
   } catch {
-    return null;
+    return text;
   }
 
-  const candidates = [parsed?.content, parsed?.content?.text, parsed?.content?.markdown];
-  const prose = candidates.find((candidate) => typeof candidate === "string" && candidate.trim());
-  return prose ? { envelope, prose, trailing: trimmed.slice(end).trim() } : null;
+  if (!parsed || typeof parsed !== "object") {
+    return text;
+  }
+
+  const trailing = trimmed.slice(end).trim();
+  const candidates = [parsed.content, parsed.content?.text, parsed.content?.markdown];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return trailing ? `${candidate}\n\n${trailing}` : candidate;
+    }
+  }
+
+  return text;
 }
