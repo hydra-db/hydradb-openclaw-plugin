@@ -189,7 +189,7 @@ function digest(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
 }
 
-// Every accepted ingest is recorded in pending-ingest.json, so awaitIngestion can wait for it.
+// Every accepted ingest is recorded in pending-ingest.json, so await-completion can wait for it.
 function createClient(configResult, dataDir) {
   const { config } = configResult;
   return new HydraClient({
@@ -565,9 +565,8 @@ async function handleUserPromptSubmit() {
   const hasIgnoreMarker = Boolean(
     configResult.config.ignoreMarker && rawPrompt.includes(configResult.config.ignoreMarker)
   );
-  // `capture: false`: the host's capture switch was off when this prompt was built.
-  const captureOff = input.capture === false;
-  const skipCapture = !rawPrompt || isSlashCommand || hasIgnoreMarker || !prompt || captureOff;
+  // `ingestion_paused`: ingestion was paused when this turn started, so it is never saved.
+  const skipCapture = !rawPrompt || isSlashCommand || hasIgnoreMarker || !prompt || input.ingestion_paused === true;
   const skipReason = !rawPrompt
     ? "empty-prompt"
     : isSlashCommand
@@ -838,7 +837,7 @@ async function retrySessionSaves(runtime, sessionIds) {
 
 // Reads { session_ids, timeout_ms, poll_ms } and prints one JSON line: { pending, completed,
 // failed, errors }, or { error, message } when it cannot check at all.
-async function handleAwaitIngestion() {
+async function handleAwaitCompletion() {
   const input = await readStdinJson();
   const deadline = Date.now() + Math.max(0, Number(input.timeout_ms) || 0);
   const pollMs = Math.max(10, Number(input.poll_ms) || 1000);
@@ -924,7 +923,7 @@ function usage() {
       "  node scripts/plugin.mjs ingest --session [--json] [id]       (upsert session)",
       "  node scripts/plugin.mjs doctor [--json]",
       "  node scripts/plugin.mjs last-recall [--json]",
-      "  node scripts/plugin.mjs await-ingestion                      (stdin: { session_ids, timeout_ms })",
+      "  node scripts/plugin.mjs await-completion                     (stdin: { session_ids, timeout_ms })",
       "",
       "  Deprecated aliases (still work, one warning): search|recall -> query,",
       "  status -> doctor, remember|save-session|sync-workspace|reindex -> ingest"
@@ -1278,8 +1277,8 @@ async function main() {
     case "last-recall":
       await handleLastRecall(args);
       return;
-    case "await-ingestion":
-      await handleAwaitIngestion();
+    case "await-completion":
+      await handleAwaitCompletion();
       return;
     // Deprecated aliases - still fully functional (warned above).
     case "status":

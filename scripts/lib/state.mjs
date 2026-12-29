@@ -247,7 +247,7 @@ async function readPending(file) {
   }
 }
 
-// Ids HydraDB accepted and the plugin has not yet seen finish indexing, for awaitIngestion:
+// Ids HydraDB accepted and the plugin has not yet seen finish indexing, for await-completion:
 // [{ id, database, collection, acceptedAt }]. Every accepted ingest adds its ids. Most users
 // never wait for them, so an entry older than a day is dropped.
 const PENDING_INGEST = "pending-ingest.json";

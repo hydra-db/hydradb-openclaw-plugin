@@ -558,7 +558,7 @@ describe("gateway methods", { skip: HOST.adapter?.kind === "openclaw" ? false : 
     const run = await runAdapter(sb, steps, options);
     assertNoKey(run);
     for (const step of run.output.steps) assert.equal(step.error, undefined, `${step.fire} threw: ${step.error}`);
-    covered.add("cmd:await-ingestion");
+    covered.add("cmd:await-completion");
     return run;
   }
 
@@ -621,13 +621,12 @@ describe("gateway methods", { skip: HOST.adapter?.kind === "openclaw" ? false : 
     );
   }
 
-  test("bad params are INVALID_REQUEST with the expected shape; setCapture is idempotent", async () =>
+  test("bad params are INVALID_REQUEST with the expected shape; unknown keys are ignored; setCapture is idempotent", async () =>
     isolated("gw-params", FAST, async ({ sb }) => {
       const bad = [
         ["memory.setCapture", undefined],
         ["memory.setCapture", {}],
         ["memory.setCapture", { enabled: "yes" }],
-        ["memory.setCapture", { enabled: true, extra: 1 }],
         ["memory.setCapture", [true]],
         ["memory.awaitIngestion", { timeoutMs: 0 }],
         ["memory.awaitIngestion", { timeoutMs: -5 }],
@@ -635,14 +634,14 @@ describe("gateway methods", { skip: HOST.adapter?.kind === "openclaw" ? false : 
         ["memory.awaitIngestion", { timeoutMs: "1000" }],
         ["memory.awaitIngestion", "soon"]
       ];
-      const run = await gatewayRun(sb, [...bad.map(([method, params]) => gateway(method, params)), setCapture(true), setCapture(true), awaitIngestion({ timeoutMs: 2000, unknown: 1 })]);
+      const run = await gatewayRun(sb, [...bad.map(([method, params]) => gateway(method, params)), setCapture(true), setCapture(true), gateway("memory.setCapture", { enabled: false, unknown: 1 }), awaitIngestion({ timeoutMs: 2000, unknown: 1 })]);
       const results = replies(run);
       bad.forEach(([method, params], i) => {
         assert.equal(results[i].ok, false, `${method} ${JSON.stringify(params)} was accepted`);
         assert.equal(results[i].error.code, "INVALID_REQUEST");
         assert.match(results[i].error.message, method === "memory.setCapture" ? /\{ "enabled": true \}/ : /"timeoutMs"/);
       });
-      assert.deepEqual(results.slice(-3, -1).map((result) => result.payload), [{ ok: true, enabled: true, previous: true }, { ok: true, enabled: true, previous: true }]);
+      assert.deepEqual(results.slice(-4, -1).map((result) => result.payload), [{ ok: true, enabled: true, previous: true }, { ok: true, enabled: true, previous: true }, { ok: true, enabled: false, previous: true }]);
       assert.equal(results.at(-1).payload.status, "completed", "an unknown key was not ignored");
     })
   );

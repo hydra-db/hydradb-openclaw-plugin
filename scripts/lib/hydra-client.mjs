@@ -573,7 +573,7 @@ export class HydraClient {
       try {
         await this.onAccepted(result.acceptedIds);
       } catch {
-        // awaitIngestion then has these ids missing; the write itself succeeded
+        // await-completion then does not wait for these ids; the write itself succeeded
       }
     }
     return result;

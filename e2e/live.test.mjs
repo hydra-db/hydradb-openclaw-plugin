@@ -629,9 +629,9 @@ if (HOST.adapter) {
 }
 
 // The evaluation-harness flow: ingest a conversation, stop saving, wait until HydraDB has
-// finished it, then ask. memory.awaitIngestion starts the engine's await-ingestion.
+// finished it, then ask. memory.awaitIngestion starts the engine's await-completion.
 if (HOST.adapter?.kind === "openclaw") {
-  scenario("gateway.await_ingestion", { covers: ["cmd:await-ingestion"] }, async () => {
+  scenario("gateway.await_ingestion", { covers: ["cmd:await-completion"] }, async () => {
     const sb = await createSandbox("gateway", { HYDRADB_API_KEY: API_KEY, HYDRADB_DATABASE: seed.database, HYDRADB_COLLECTION: "", HYDRADB_BASE_URL: BASE_URL });
     seed.sandboxes.gateway = sb;
     const sessionId = `${SESSION_ID}-gw`;
