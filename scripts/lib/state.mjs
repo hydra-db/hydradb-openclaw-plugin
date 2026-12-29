@@ -247,6 +247,67 @@ async function readPending(file) {
   }
 }
 
+// Ids HydraDB accepted and the plugin has not yet seen finish indexing, for awaitIngestion:
+// [{ id, database, collection, acceptedAt }]. Every accepted ingest adds its ids. Most users
+// never wait for them, so an entry older than a day is dropped.
+const PENDING_INGEST = "pending-ingest.json";
+const PENDING_INGEST_TTL_MS = 24 * 60 * 60 * 1000;
+
+const sameEntry = (a, b) => a.id === b.id && a.database === b.database && a.collection === b.collection;
+
+/** The ids still waiting to finish indexing, oldest first. */
+export async function readPendingIngest(dataDir) {
+  const fresh = Date.now() - PENDING_INGEST_TTL_MS;
+  try {
+    const parsed = JSON.parse(await fs.readFile(path.join(dataDir, PENDING_INGEST), "utf8"));
+    return (Array.isArray(parsed) ? parsed : []).filter(
+      (entry) =>
+        entry && typeof entry.id === "string" && typeof entry.database === "string" && typeof entry.collection === "string" && Date.parse(entry.acceptedAt) > fresh
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function updatePendingIngest(dataDir, change) {
+  await ensureDataDir(dataDir);
+  const file = path.join(dataDir, PENDING_INGEST);
+  return withLock(`${file}.lock`, { ...STATE_LOCK, what: PENDING_INGEST }, async () => {
+    const entries = await readPendingIngest(dataDir);
+    const { next, result } = change(entries);
+    if (next.length) {
+      await writeAtomically(file, JSON.stringify(next));
+    } else {
+      await fs.rm(file, { force: true });
+    }
+    return result;
+  });
+}
+
+/** Record ids HydraDB just accepted. An id ingested again starts waiting again. */
+export async function addPendingIngest(dataDir, { database, collection }, ids) {
+  const acceptedAt = new Date().toISOString();
+  const added = ids.map((id) => ({ id, database, collection, acceptedAt }));
+  await updatePendingIngest(dataDir, (entries) => ({
+    next: [...entries.filter((entry) => !added.some((item) => sameEntry(entry, item))), ...added]
+  }));
+}
+
+/**
+ * Forget ids of one database and collection that were seen finished at `seenAt`. An id accepted
+ * again after that moment keeps waiting: the status read may predate its new ingest.
+ * @returns {Promise<string[]>} the ids removed
+ */
+export async function removePendingIngest(dataDir, { database, collection }, ids, seenAt) {
+  const done = new Set(ids);
+  return updatePendingIngest(dataDir, (entries) => {
+    const removed = entries.filter(
+      (entry) => entry.database === database && entry.collection === collection && done.has(entry.id) && Date.parse(entry.acceptedAt) <= seenAt
+    );
+    return { next: entries.filter((entry) => !removed.includes(entry)), result: removed.map((entry) => entry.id) };
+  });
+}
+
 async function writeAtomically(file, text) {
   const tempPath = `${file}.${process.pid}.${Date.now()}.tmp`;
   await fs.writeFile(tempPath, text, "utf8");

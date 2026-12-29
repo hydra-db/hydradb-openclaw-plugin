@@ -434,11 +434,14 @@ export class HydraClient {
     baseUrl = DEFAULT_API_BASE,
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     writeTimeoutMs = DEFAULT_WRITE_TIMEOUT_MS,
+    // Called with the ids of every ingest the API accepted.
+    onAccepted,
     // Test seams only (never set in production): inject a capturing fetch or a
     // spy SDK client so wire-level tests need no network. Forwarded verbatim.
     fetch: fetchImpl,
     sdkClient
   } = {}) {
+    this.onAccepted = onAccepted;
     // Kept as public fields: plugin code duck-types tenantId/subTenantId
     // (workspace-sync.mjs) and other call sites read them directly.
     this.tenantId = tenantId;
@@ -504,7 +507,7 @@ export class HydraClient {
       },
       { timeoutMs: options.timeoutMs ?? this.writeTimeoutMs }
     );
-    return { ...classifyIngestion(requestedIds, data), data };
+    return this.accepted({ ...classifyIngestion(requestedIds, data), data });
   }
 
   async addTextMemory(text, options = {}) {
@@ -561,7 +564,31 @@ export class HydraClient {
       },
       { timeoutMs: this.writeTimeoutMs }
     );
-    return { ...classifyIngestion(requestedIds, data), data };
+    return this.accepted({ ...classifyIngestion(requestedIds, data), data });
+  }
+
+  // A failure to record the ids must not turn a stored write into a failed one.
+  async accepted(result) {
+    if (result.acceptedIds.length && this.onAccepted) {
+      try {
+        await this.onAccepted(result.acceptedIds);
+      } catch {
+        // awaitIngestion then has these ids missing; the write itself succeeded
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Indexing status per id, from GET /context/status.
+   * @returns {Promise<Map<string, { indexing_status?: string, error_code?: string, error_message?: string }>>}
+   */
+  async ingestionStatus(ids, options = {}) {
+    const data = await this._hydra.context.ingestionStatus(
+      { ids: ids.join(",") },
+      { timeoutMs: options.timeoutMs ?? this.requestTimeoutMs }
+    );
+    return new Map((Array.isArray(data?.statuses) ? data.statuses : []).map((entry) => [String(entry?.id), entry]));
   }
 
   // Returns { deletedIds, failedIds, data }: which ids the server confirmed

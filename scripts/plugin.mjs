@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import { formatStatus, loadConfig, PROJECT_CONFIG_FILES } from "./lib/config.mjs";
 import { HOST } from "./lib/host.mjs";
@@ -16,9 +17,12 @@ import {
 } from "./lib/hydra-client.mjs";
 import { redactSecrets, wasRedacted } from "./lib/sanitize.mjs";
 import {
+  addPendingIngest,
   addPendingSyncPaths,
   LockBusyError,
+  readPendingIngest,
   readState,
+  removePendingIngest,
   selectSession,
   takePendingSyncPaths,
   withWorkspaceSyncLock,
@@ -185,21 +189,30 @@ function digest(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
 }
 
+// Every accepted ingest is recorded in pending-ingest.json, so awaitIngestion can wait for it.
+function createClient(configResult, dataDir) {
+  const { config } = configResult;
+  return new HydraClient({
+    baseUrl: config.apiBaseUrl,
+    apiKey: config.apiKey,
+    tenantId: config.tenantId,
+    subTenantId: config.subTenantId,
+    requestTimeoutMs: config.requestTimeoutMs,
+    writeTimeoutMs: config.writeTimeoutMs,
+    onAccepted: (ids) => addPendingIngest(dataDir, ingestScope(config), ids)
+  });
+}
+
+function ingestScope(config) {
+  return { database: config.tenantId || "", collection: config.subTenantId ?? "" };
+}
+
 async function getRuntime() {
   const cwd = process.cwd();
   const dataDir = await fallbackDataDir(cwd);
   const configResult = await loadConfig(cwd, dataDir);
   const state = await readState(dataDir);
-  const client = configResult.configured
-    ? new HydraClient({
-        baseUrl: configResult.config.apiBaseUrl,
-        apiKey: configResult.config.apiKey,
-        tenantId: configResult.config.tenantId,
-        subTenantId: configResult.config.subTenantId,
-        requestTimeoutMs: configResult.config.requestTimeoutMs,
-        writeTimeoutMs: configResult.config.writeTimeoutMs
-      })
-    : null;
+  const client = configResult.configured ? createClient(configResult, dataDir) : null;
 
   return {
     cwd,
@@ -394,12 +407,14 @@ function queuePendingCapture(session, capture) {
  * @param client object - the Hydra client wrapper
  * @param configResult object - the resolved plugin configuration
  * @param session object - the per-session state record whose queue drains
+ * @return {{ id: string, message: string }[]} the captures still queued, with why they failed
  */
 async function flushPendingCaptures({ client, configResult, session }) {
   if (!Array.isArray(session.pendingCaptures) || !session.pendingCaptures.length) {
-    return;
+    return [];
   }
   const remaining = [];
+  const failures = [];
   for (const pending of session.pendingCaptures) {
     try {
       await autoCaptureTurn({ client, configResult, ...pending });
@@ -407,13 +422,15 @@ async function flushPendingCaptures({ client, configResult, session }) {
         session.lastCaptureHash = pending.captureHash;
         session.lastCaptureUpdatedAt = new Date().toISOString();
       }
-    } catch {
+    } catch (error) {
       // Keep the turn queued so a transient failure retries on a later stop; the
       // queue is bounded by MAX_PENDING_CAPTURES, which evicts the oldest turns.
       remaining.push(pending);
+      failures.push({ id: pending.sourceId, message: redactSecrets(error.message) });
     }
   }
   session.pendingCaptures = remaining;
+  return failures;
 }
 
 async function handleSessionStart() {
@@ -548,7 +565,9 @@ async function handleUserPromptSubmit() {
   const hasIgnoreMarker = Boolean(
     configResult.config.ignoreMarker && rawPrompt.includes(configResult.config.ignoreMarker)
   );
-  const skipCapture = !rawPrompt || isSlashCommand || hasIgnoreMarker || !prompt;
+  // `capture: false`: the host's capture switch was off when this prompt was built.
+  const captureOff = input.capture === false;
+  const skipCapture = !rawPrompt || isSlashCommand || hasIgnoreMarker || !prompt || captureOff;
   const skipReason = !rawPrompt
     ? "empty-prompt"
     : isSlashCommand
@@ -774,6 +793,122 @@ async function handlePostToolUse() {
   }
 }
 
+// A status read is retried after these; any other answer is final.
+const isRetryableStatusError = (error) => error.status == null || error.status === 429 || error.status >= 500;
+// HydraDB can answer FILE_NOT_FOUND for an id it accepted a moment ago.
+const NOT_FOUND_GRACE_MS = 30000;
+const STATUS_BATCH_CHARS = 1500;
+
+function statusBatches(ids) {
+  const batches = [];
+  for (const id of ids) {
+    const last = batches.at(-1);
+    if (last && last.join(",").length + id.length < STATUS_BATCH_CHARS) last.push(id);
+    else batches.push([id]);
+  }
+  return batches;
+}
+
+// Saves that failed and are still queued, for the sessions this host process touched only.
+async function retrySessionSaves(runtime, sessionIds) {
+  const { client, configResult, dataDir } = runtime;
+  const { captureMode } = configResult.config;
+  const errors = [];
+  for (const sessionId of sessionIds) {
+    const state = await readState(dataDir);
+    const session = state.sessions[sessionId];
+    if (!session) continue;
+    if (captureMode === "turn" || captureMode === "both") {
+      const failures = await flushPendingCaptures({ client, configResult, session });
+      errors.push(...failures.map((failure) => ({ id: failure.id, code: "SAVE_FAILED", message: failure.message })));
+    }
+    if (captureMode === "session-upsert" || captureMode === "both") {
+      try {
+        if (Array.isArray(session.turns) && session.turns.length) {
+          await autoUpsertSession({ client, configResult, sessionId, session });
+        }
+      } catch (error) {
+        errors.push({ id: sessionMemorySourceId(sessionId), code: "SAVE_FAILED", message: redactSecrets(error.message) });
+      }
+    }
+    await writeState(dataDir, state);
+  }
+  return errors;
+}
+
+// Reads { session_ids, timeout_ms, poll_ms } and prints one JSON line: { pending, completed,
+// failed, errors }, or { error, message } when it cannot check at all.
+async function handleAwaitIngestion() {
+  const input = await readStdinJson();
+  const deadline = Date.now() + Math.max(0, Number(input.timeout_ms) || 0);
+  const pollMs = Math.max(10, Number(input.poll_ms) || 1000);
+  const runtime = await getRuntime();
+  const { configResult, dataDir } = runtime;
+  if (!runtime.client) {
+    emitJson({ error: "not_configured", message: "HydraDB is not configured: set HYDRADB_API_KEY and HYDRADB_DATABASE" });
+    return;
+  }
+  const scope = ingestScope(configResult.config);
+  const sessionIds = Array.isArray(input.session_ids) ? input.session_ids.filter((id) => typeof id === "string") : [];
+  const errors = Date.now() < deadline ? await retrySessionSaves(runtime, sessionIds) : [];
+  let completed = 0;
+  let pending = 0;
+
+  for (;;) {
+    const waiting = (await readPendingIngest(dataDir)).filter(
+      (entry) => entry.database === scope.database && entry.collection === scope.collection
+    );
+    const left = deadline - Date.now();
+    if (!waiting.length || left <= 0) {
+      pending = waiting.length;
+      break;
+    }
+    const seenAt = Date.now();
+    // A fresh client each round: one that failed to connect fails every later call at once.
+    const client = createClient(configResult, dataDir);
+    const statuses = new Map();
+    try {
+      for (const batch of statusBatches(waiting.map((entry) => entry.id))) {
+        const timeoutMs = Math.max(1000, Math.min(configResult.config.requestTimeoutMs, deadline - Date.now()));
+        for (const [id, status] of await client.ingestionStatus(batch, { timeoutMs })) statuses.set(id, status);
+      }
+    } catch (error) {
+      if (error.status === 401 || error.status === 403) {
+        emitJson({ error: "unauthorized", message: redactSecrets(error.message) });
+        return;
+      }
+      if (!isRetryableStatusError(error)) {
+        errors.push(...waiting.map((entry) => ({ id: entry.id, code: `HTTP_${error.status}`, message: redactSecrets(error.message) })));
+        break;
+      }
+      await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())));
+      continue;
+    }
+
+    const done = [];
+    const failed = new Map();
+    for (const entry of waiting) {
+      const status = statuses.get(entry.id);
+      if (status?.indexing_status === "completed") {
+        done.push(entry.id);
+      } else if (status?.indexing_status === "errored") {
+        const fresh = status.error_code === "FILE_NOT_FOUND" && seenAt - Date.parse(entry.acceptedAt) < NOT_FOUND_GRACE_MS;
+        if (!fresh) failed.set(entry.id, { id: entry.id, code: status.error_code || "ERRORED", message: redactSecrets(status.error_message || status.message || "indexing failed") });
+      }
+    }
+    const removed = await removePendingIngest(dataDir, scope, [...done, ...failed.keys()], seenAt);
+    for (const id of removed) {
+      if (failed.has(id)) errors.push(failed.get(id));
+      else completed += 1;
+    }
+    if (removed.length < waiting.length) {
+      await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())));
+    }
+  }
+
+  emitJson({ pending, completed, failed: errors.length, errors });
+}
+
 function usage() {
   process.stderr.write(
     [
@@ -789,6 +924,7 @@ function usage() {
       "  node scripts/plugin.mjs ingest --session [--json] [id]       (upsert session)",
       "  node scripts/plugin.mjs doctor [--json]",
       "  node scripts/plugin.mjs last-recall [--json]",
+      "  node scripts/plugin.mjs await-ingestion                      (stdin: { session_ids, timeout_ms })",
       "",
       "  Deprecated aliases (still work, one warning): search|recall -> query,",
       "  status -> doctor, remember|save-session|sync-workspace|reindex -> ingest"
@@ -1141,6 +1277,9 @@ async function main() {
       return;
     case "last-recall":
       await handleLastRecall(args);
+      return;
+    case "await-ingestion":
+      await handleAwaitIngestion();
       return;
     // Deprecated aliases - still fully functional (warned above).
     case "status":

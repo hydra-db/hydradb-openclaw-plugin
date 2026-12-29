@@ -96,6 +96,8 @@ export function createEngineRunner({
   backgroundTimeoutMs = BACKGROUND_TIMEOUT_MS
 } = {}) {
   const lanes = new Map();
+  // The start() runs not yet finished, for settled().
+  const background = new Set();
 
   function enqueue(lane, task) {
     if (lane == null) {
@@ -124,11 +126,12 @@ export function createEngineRunner({
      * for the turn's capture, but skip the recall nobody waits for).
      * @param {string} subcommand the engine subcommand, for example user-prompt-submit
      * @param {string} stdin the hook JSON for the engine
-     * @param {{ lane?: string, env?: NodeJS.ProcessEnv, late?: NodeJS.ProcessEnv }} [options]
+     * @param {{ lane?: string, env?: NodeJS.ProcessEnv, late?: NodeJS.ProcessEnv, timeoutMs?: number }} [options]
+     *   `timeoutMs` replaces recallTimeoutMs for this run
      * @returns {Promise<string>} stdout, or "" when the time limit was reached
      */
-    run(subcommand, stdin, { lane, env: runEnv, late } = {}) {
-      const deadline = Date.now() + recallTimeoutMs;
+    run(subcommand, stdin, { lane, env: runEnv, late, timeoutMs = recallTimeoutMs } = {}) {
+      const deadline = Date.now() + timeoutMs;
       const runEnvironment = runEnv ?? env();
       const queued = enqueue(lane, () => {
         const remaining = deadline - Date.now();
@@ -139,7 +142,7 @@ export function createEngineRunner({
       });
       let timer;
       const timeUp = new Promise((resolve) => {
-        timer = setTimeout(() => resolve(""), recallTimeoutMs);
+        timer = setTimeout(() => resolve(""), timeoutMs);
         timer.unref();
       });
       return Promise.race([queued, timeUp]).finally(() => clearTimeout(timer));
@@ -154,7 +157,18 @@ export function createEngineRunner({
      */
     start(subcommand, stdin, { lane, env: runEnv } = {}) {
       const runEnvironment = runEnv ?? env();
-      enqueue(lane, () => spawnEngine(runner, subcommand, stdin, runEnvironment, backgroundTimeoutMs, true));
+      const done = enqueue(lane, () => spawnEngine(runner, subcommand, stdin, runEnvironment, backgroundTimeoutMs, true));
+      background.add(done);
+      done.finally(() => background.delete(done));
+    },
+
+    /**
+     * Resolve when the background runs (start()) asked for before this call have finished.
+     * Later runs, and awaited runs (run()), are not waited for.
+     * @returns {Promise<void>}
+     */
+    async settled() {
+      await Promise.allSettled([...background]);
     }
   };
 }
