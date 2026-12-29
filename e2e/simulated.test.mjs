@@ -497,6 +497,14 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
     })
   );
 
+  test("maxContextChars below its minimum still limits the text", async () =>
+    isolated("prompt-cap-invalid", { HYDRADB_MAX_CONTEXT_CHARS: "300" }, async ({ sim, sb }) => {
+      sim.setQueryChunks("memory", longChunks, longPrompt);
+      const context = await injected(sb, "How was the ledger cutover verified?");
+      assert.ok(context.length > 5000 && context.length <= 7000, `block is ${context.length} characters`);
+    })
+  );
+
   test("recall with no results injects nothing", async () =>
     isolated("prompt-empty", {}, async ({ sim, sb }) => {
       sim.setResult("query", "empty_list");

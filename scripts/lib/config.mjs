@@ -438,9 +438,10 @@ export async function loadConfig(cwd, dataDir) {
     ),
     recallMode: merged.recallMode === "thinking" ? "thinking" : "fast",
     graphContext: parseBoolean(merged.graphContext, DEFAULTS.graphContext, errors, "graphContext"),
+    // A limit that was set but is not usable keeps the text short; only an unset one means no limit.
     maxContextChars: parseNumber(
       merged.maxContextChars,
-      DEFAULTS.maxContextChars,
+      merged.maxContextChars == null ? DEFAULTS.maxContextChars : 7000,
       errors,
       "maxContextChars",
       { min: 512 }
