@@ -691,3 +691,186 @@ describe("a session longer than 50 turns", { concurrency: 8 }, () => {
       { settings: { HYDRADB_CAPTURE_MODE: "off" } }
     ));
 });
+
+// A server bug (ENG-5738): a save that arrives while HydraDB processes the one before it is dropped,
+// and the status is `completed` with the older text.
+describe("a save that HydraDB dropped", { concurrency: 8 }, () => {
+  const PART_1 = "claude-session:s:memory";
+  const PART_2 = "claude-session:s:memory:2";
+  const isSearch = (request) => request.family === "query" && request.json.query.startsWith("## Turn ");
+  const searches = (gw) => gw.sim.requests.filter(isSearch).length;
+  const sentIds = (gw) => gw.sent().map((item) => item.source_id);
+  const finds = (gw, id, text) => gw.sim.textOf(id).includes(text);
+
+  /** Turns of session `s` whose saves come one right after the other, each accepted. */
+  async function talk(gw, ...topics) {
+    for (const topic of topics) {
+      const before = gw.sent().length;
+      await gw.turn("s", P(topic), R(topic));
+      await until(async () => gw.sent().length > before && (await gw.ledger()).every((entry) => !entry.unsent), `${topic} is saved`);
+    }
+  }
+
+  /** Turns of session `s` of which HydraDB indexes only the first of each memory. */
+  async function talkDropped(gw, ...topics) {
+    gw.sim.setProcessing(Infinity, { isDropping: true });
+    await talk(gw, ...topics);
+    gw.sim.setProcessing(300, { isDropping: true });
+    gw.sim.finishProcessing();
+  }
+
+  test("the missing turns are saved again exactly once, and the call answers when search has them", () =>
+    withGateway("dropped", async (gw) => {
+      await talkDropped(gw, "freeze", "ledger", "rota");
+      assert.ok(!finds(gw, PART_1, R("ledger")));
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.ok(finds(gw, PART_1, R("rota")), "the last turn is not in search");
+      assert.equal(gw.sent().length, 4);
+      assert.equal(gw.sent()[3].text, gw.sent()[2].text);
+      assert.equal(gw.sent()[3].title, gw.sent()[2].title);
+      const before = gw.sim.requests.length;
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 0, 0]);
+      assert.equal(gw.sim.requests.length, before, "a finished memory was looked at again");
+    })
+  );
+
+  test("nothing is sent again when search has the last turn, also when it is long or search is a little late", () =>
+    withGateway("notdropped", async (gw) => {
+      await talk(gw, "freeze", "rota ".repeat(600));
+      gw.sim.setResult("query", "empty_list", 1, isSearch);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.deepEqual([gw.sent().length, searches(gw)], [2, 2]);
+    })
+  );
+
+  test("a memory that was saved once, or saved again after a call reported it, is not looked for", () =>
+    withGateway("savedonce", async (gw) => {
+      for (const topic of ["freeze", "ledger"]) {
+        await talk(gw, topic);
+        assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+        await until(async () => !(await gw.ledger()).length, "the memory is forgotten");
+      }
+      assert.deepEqual([gw.sent().length, searches(gw)], [2, 0]);
+    })
+  );
+
+  test("a full memory and the current one are both saved again", () =>
+    withGateway("droppedparts", async (gw) => {
+      const savedAt = new Date().toISOString();
+      const turns = Array.from({ length: 48 }, (_, i) => ({ user: `question ${i + 1}`, assistant: `answer ${i + 1}`, savedAt }));
+      await gw.sb.writeState({ version: 1, files: {}, sessions: { s: { turns, turnsUpdatedAt: savedAt } }, lastSessionId: "s", lastRecall: null });
+      await talkDropped(gw, "turn 49", "turn 50", "turn 51", "turn 52");
+      assert.deepEqual(sentIds(gw), [PART_1, PART_1, PART_2, PART_2]);
+      assert.deepEqual(counts(await gw.wait(15000)), ["completed", 0, 2, 0]);
+      assert.deepEqual(sentIds(gw).slice(4).sort(), [PART_1, PART_2]);
+      assert.ok(finds(gw, PART_1, R("turn 50")) && !finds(gw, PART_1, R("turn 51")), "the full memory lacks its last turn");
+      assert.ok(finds(gw, PART_2, R("turn 52")), "the current memory lacks its last turn");
+    })
+  );
+
+  test("a call whose time is up during the search or the extra save answers timeout, and the next one goes on", () =>
+    withGateway("droppeddeadline", async (gw) => {
+      await talkDropped(gw, "freeze", "ledger");
+      gw.sim.setResult("query", "timeout", 1, isSearch);
+      const during = await gw.wait(1000);
+      assert.deepEqual(counts(during), ["timeout", 1, 0, 0]);
+      assert.ok(during.ms < 3000, `answered ${during.ms} ms after a 1000 ms deadline`);
+      assert.equal(gw.sent().length, 2);
+
+      gw.sim.setProcessing(Infinity, { isDropping: true });
+      const saving = await gw.wait(3000);
+      assert.deepEqual(counts(saving), ["timeout", 1, 0, 0]);
+      assert.ok(saving.ms < 5000, `answered ${saving.ms} ms after a 3000 ms deadline`);
+      gw.sim.setProcessing(300, { isDropping: true });
+      gw.sim.finishProcessing();
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.ok(finds(gw, PART_1, R("ledger")));
+      assert.equal(gw.sent().length, 3);
+    }, { slowMs: 4000 })
+  );
+
+  test("a gateway that restarts before the extra save, and again while HydraDB processes it, goes on", () =>
+    withGateway("droppedrestart", async (gw) => {
+      const restart = async () => gw.load((await loadPlugin()).register);
+      await talkDropped(gw, "freeze", "ledger");
+      await restart();
+      gw.sim.setProcessing(Infinity, { isDropping: true });
+      assert.deepEqual(counts(await gw.wait(4000)), ["timeout", 1, 0, 0]);
+      assert.equal(gw.sent().length, 3);
+      await restart();
+      gw.sim.finishProcessing();
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.ok(finds(gw, PART_1, R("ledger")));
+      assert.equal(gw.sent().length, 3);
+    })
+  );
+
+  test("calls at the same time save the missing turns once, and both report the memory", () =>
+    withGateway("droppedtwice", async (gw) => {
+      await talkDropped(gw, "freeze", "ledger");
+      const replies = await Promise.all([gw.wait(), gw.wait(), gw.wait()]);
+      for (const reply of replies) assert.deepEqual(counts(reply), ["completed", 0, 1, 0]);
+      assert.ok(finds(gw, PART_1, R("ledger")));
+      assert.equal(gw.sent().length, 3);
+    })
+  );
+
+  test("a search that fails sends nothing: the memory is pending, and the next call looks again", () =>
+    withGateway("searchfails", async (gw) => {
+      await talk(gw, "freeze", "ledger");
+      for (const result of ["500", "429", "reset"]) {
+        gw.sim.setResult("query", result, undefined, isSearch);
+        assert.deepEqual(counts(await gw.wait(1200)), ["timeout", 1, 0, 0], result);
+      }
+      gw.sim.setResult("query", null);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.equal(gw.sent().length, 2);
+    })
+  );
+
+  test("when HydraDB refuses the search, the status is what counts", () =>
+    withGateway("searchrefused", async (gw) => {
+      await talk(gw, "freeze", "ledger");
+      gw.sim.setResult("query", "403", undefined, isSearch);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.deepEqual([gw.sent().length, searches(gw)], [2, 1]);
+    })
+  );
+
+  test("a memory that search never finds is saved again only once", () =>
+    withGateway("neverfound", async (gw) => {
+      await talk(gw, "freeze", "ledger");
+      gw.sim.setResult("query", "empty_list", undefined, isSearch);
+      assert.deepEqual(counts(await gw.wait()), ["completed", 0, 1, 0]);
+      assert.equal(gw.sent().length, 3);
+    })
+  );
+
+  test("a turn after the extra save is checked as well", () =>
+    withGateway("droppedagain", async (gw) => {
+      await talkDropped(gw, "freeze", "ledger");
+      gw.sim.setProcessing(Infinity, { isDropping: true });
+      const wait = gw.wait(15000);
+      await until(() => gw.sent().length === 3, "the missing turn is saved again");
+      await talkDropped(gw, "rota");
+      await wait;
+      assert.equal((await gw.wait()).status, "completed");
+      assert.ok(finds(gw, PART_1, R("rota")));
+      assert.equal(gw.sent().length, 5);
+    })
+  );
+
+  test("capture mode turn is never looked for, and mode both only for the session", () =>
+    withGateway("droppedturns", async (gw) => {
+      for (const [mode, sent, looked] of [["turn", 2, 0], ["both", 5, 1]]) {
+        gw.env.HYDRADB_CAPTURE_MODE = mode;
+        gw.sim.clear();
+        await talkDropped(gw, `${mode} freeze`, `${mode} ledger`);
+        assert.equal((await gw.wait()).status, "completed");
+        assert.equal(gw.sent().length, sent, mode);
+        assert.equal(searches(gw) > 0, looked > 0, mode);
+      }
+      assert.ok(finds(gw, PART_1, R("both ledger")));
+    })
+  );
+});

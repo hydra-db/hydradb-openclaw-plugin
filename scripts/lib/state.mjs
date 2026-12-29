@@ -3,6 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
+import { sessionIdOfPart } from "./session-parts.mjs";
+
 const DEFAULT_STATE = {
   version: 1,
   files: {},
@@ -258,7 +260,17 @@ async function readPending(file) {
 //   acceptedAt  when HydraDB last accepted the id
 //   unsent      the newest text of the id is not accepted yet
 //   error       { code, message }: the id cannot be saved, kept until a caller was told
+// HydraDB can drop a save that arrives while it processes the one before it, and still report
+// `completed` (ENG-5738). A memory of a session that was saved so has also:
+//   overlaps    the save before this one is not known to be finished
+//   newest      { title, text }: what was sent, until search has found its last turn
+//   missedAt    when search first did not find it
+//   resend      it is unsent because search did not find it, so `newest` is sent once more
+// When HydraDB has the fix, search always finds the last turn and nothing is sent again. These
+// fields, markMissing() and checkNewest() in plugin.mjs can then be removed.
 const PENDING_INGEST = "pending-ingest.json";
+// As many memories of a session as session-parts.mjs keeps: five full ones and the current one.
+const MAX_NEWEST_PER_SESSION = 6;
 const PENDING_INGEST_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** The entries of one database and collection, oldest first. */
@@ -292,6 +304,7 @@ async function updatePendingIngest(dataDir, { database, collection }, ids, chang
       const next = change(old, id);
       if (next) entries.push({ ...next, id, database, collection, since: next.since ?? updatedAt, updatedAt });
     }
+    dropOldTexts(entries);
     if (entries.length) {
       await writeAtomically(file, JSON.stringify(entries));
     } else {
@@ -300,15 +313,44 @@ async function updatePendingIngest(dataDir, { database, collection }, ids, chang
   });
 }
 
-/** Record ids whose newest text is about to be sent. */
-export async function markUnsent(dataDir, scope, ids) {
-  await updatePendingIngest(dataDir, scope, ids, (entry) => ({ ...entry, unsent: true, error: undefined }));
+/** Keep the text of only the last memories of each session; `entries` are in the order they changed. */
+function dropOldTexts(entries) {
+  const counts = new Map();
+  for (const entry of entries.filter(({ newest }) => newest).reverse()) {
+    const session = sessionIdOfPart(entry.id);
+    counts.set(session, (counts.get(session) ?? 0) + 1);
+    if (counts.get(session) > MAX_NEWEST_PER_SESSION) delete entry.newest;
+  }
 }
 
-/** Record ids whose newest text HydraDB just accepted. */
-export async function markAccepted(dataDir, scope, ids) {
+/** Record ids whose newest text is about to be sent. */
+export async function markUnsent(dataDir, scope, ids) {
+  await updatePendingIngest(dataDir, scope, ids, (entry) => ({ ...entry, unsent: true, error: undefined, resend: undefined, overlaps: Boolean(entry) }));
+}
+
+/** Record ids whose newest text HydraDB just accepted; `texts` has the { title, text } of session memories by id. */
+export async function markAccepted(dataDir, scope, ids, texts = new Map()) {
   const acceptedAt = new Date().toISOString();
-  await updatePendingIngest(dataDir, scope, ids, (entry) => ({ since: entry?.since, acceptedAt }));
+  await updatePendingIngest(dataDir, scope, ids, (entry, id) => {
+    // The save before a resend is finished, so one is enough.
+    const canBeDropped = !entry?.resend && (entry?.overlaps || entry?.acceptedAt);
+    return { since: entry?.since, acceptedAt, newest: canBeDropped ? texts.get(id) : undefined };
+  });
+}
+
+/**
+ * Record that search did not find the newest text of `entries`, as they were read. After `graceMs`,
+ * as search can be a little behind the status, the text is unsent again.
+ */
+export async function markMissing(dataDir, scope, entries, graceMs) {
+  const readAs = new Map(entries.map((entry) => [entry.id, entry]));
+  const now = Date.now();
+  await updatePendingIngest(dataDir, scope, [...readAs.keys()], (entry, id) => {
+    // Another call or a new turn sends it, or has sent it, meanwhile.
+    if (!entry || entry.unsent || entry.acceptedAt !== readAs.get(id).acceptedAt) return entry;
+    const missedAt = entry.missedAt ?? now;
+    return { ...entry, missedAt, ...(now - missedAt >= graceMs ? { unsent: true, resend: true } : {}) };
+  });
 }
 
 /** Record that an id cannot be saved. */

@@ -10,7 +10,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { addTurn, markPartSaved, sessionIdOfPart, sessionParts } from "../scripts/lib/session-parts.mjs";
-import { readState, writeState } from "../scripts/lib/state.mjs";
+import { markAccepted, readPendingIngest, readState, writeState } from "../scripts/lib/state.mjs";
 
 const turn = (number) => ({ user: `question ${number}`, assistant: `answer ${number}`, savedAt: new Date(number * 1000).toISOString() });
 const unsaved = (session) => sessionParts("s", session, "ws").filter((part) => !part.isSaved);
@@ -86,4 +86,21 @@ test("a writer with older turns does not change which part the newer turns are",
   const { s } = (await readState(dataDir)).sessions;
   assert.equal(s.pendingPrompt, "question 52");
   assert.deepEqual(ranges(sessionParts("s", s, "ws")), [["claude-session:s:memory", 1, 50], ["claude-session:s:memory:2", 49, 51]]);
+});
+
+test("the texts kept to be sent again are those of the last six memories of each session", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "hydradb-newest-"));
+  const scope = { database: "db", collection: "" };
+  const ids = Array.from({ length: 8 }, (_, index) => `claude-session:s:memory${index ? `:${index + 1}` : ""}`);
+  try {
+    for (const id of [...ids, "claude-session:other:memory"]) {
+      for (const text of ["one", "two"]) await markAccepted(dataDir, scope, [id], new Map([[id, { title: id, text }]]));
+    }
+    const entries = await readPendingIngest(dataDir, scope);
+    assert.equal(entries.length, 9);
+    assert.deepEqual(entries.filter((entry) => entry.newest).map((entry) => entry.id), [...ids.slice(2), "claude-session:other:memory"]);
+    assert.ok(entries.every((entry) => !entry.newest || entry.newest.text === "two"));
+  } finally {
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
 });

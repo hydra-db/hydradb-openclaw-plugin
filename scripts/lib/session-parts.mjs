@@ -48,6 +48,11 @@ export function sessionIdOfPart(id) {
   return /^claude-session:(.*):memory(?::\d+)?$/.exec(id)?.[1] ?? null;
 }
 
+/** The last turn in the text of a part, from its heading on. */
+export function lastTurnOf(text) {
+  return text.slice(text.lastIndexOf("\n## Turn ") + 1);
+}
+
 /**
  * The parts of a session whose turns are still kept, oldest first: the full ones that are not
  * saved, then the current one. `isSaved` tells whether HydraDB accepted the part as it is now.

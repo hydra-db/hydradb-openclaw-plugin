@@ -16,12 +16,13 @@ import {
   HydraClient
 } from "./lib/hydra-client.mjs";
 import { extractVisibleText, redactSecrets, wasRedacted } from "./lib/sanitize.mjs";
-import { addTurn, dropPart, markPartSaved, sessionIdOfPart, sessionParts } from "./lib/session-parts.mjs";
+import { addTurn, dropPart, lastTurnOf, markPartSaved, sessionIdOfPart, sessionParts } from "./lib/session-parts.mjs";
 import {
   addPendingSyncPaths,
   forgetPendingIngest,
   LockBusyError,
   markAccepted,
+  markMissing,
   markRejected,
   markUnsent,
   readPendingIngest,
@@ -173,9 +174,14 @@ function createClient(configResult, dataDir) {
     subTenantId: config.subTenantId,
     requestTimeoutMs: config.requestTimeoutMs,
     writeTimeoutMs: config.writeTimeoutMs,
-    onAccepted: (ids) => markAccepted(dataDir, scope, ids),
+    onAccepted: (ids, memories) => markAccepted(dataDir, scope, ids, sessionTexts(memories)),
     onDeleted: (ids) => forgetPendingIngest(dataDir, scope, ids)
   });
+}
+
+/** The { title, text } of each memory of a session in `memories`, by id. */
+function sessionTexts(memories) {
+  return new Map(memories.filter((memory) => sessionIdOfPart(memory.source_id)).map(({ source_id: id, title, text }) => [id, { title, text }]));
 }
 
 function ingestScope(config) {
@@ -301,17 +307,21 @@ async function autoCaptureTurn({ client, configResult, sessionId, userPrompt, as
   assertIngestAccepted(result, "conversation capture");
 }
 
-async function sendPart({ client, configResult }, session, part) {
-  const result = await client.addTextMemory(part.text, {
+async function sendSessionText({ client, configResult }, { id, title, text }) {
+  const result = await client.addTextMemory(text, {
     infer: true,
     isMarkdown: true,
-    title: part.title,
+    title,
     userName: configResult.config.userName || undefined,
     customInstructions:
       configResult.config.memoryCustomInstructions || DEFAULT_MEMORY_CAPTURE_INSTRUCTIONS,
-    sourceId: part.id
+    sourceId: id
   });
   assertIngestAccepted(result, "session save");
+}
+
+async function sendPart(runtime, session, part) {
+  await sendSessionText(runtime, part);
   markPartSaved(session, part);
 }
 
@@ -838,12 +848,53 @@ function judgeStatus(entry, status, seenAt) {
   };
 }
 
+const SEARCHES_AT_ONCE = 8;
+// How much of a turn to search for, and how much of its start one chunk must have: a long turn is
+// split over chunks.
+const SEARCH_CHARS = 500;
+const MATCH_CHARS = 100;
+
+/**
+ * Which of `finished` HydraDB has with their newest text: those whose last turn a search finds.
+ * One it does not find for 3 rounds is unsent again. One whose search failed is looked for again
+ * in the next round.
+ */
+async function checkNewest({ dataDir, configResult }, finished, entries, { deadline, poll_ms: pollMs }) {
+  const found = [];
+  const missing = [];
+  const client = createClient(configResult, dataDir);
+  for (let at = 0; at < finished.length && Date.now() < deadline; at += SEARCHES_AT_ONCE) {
+    const timeoutMs = Math.max(1000, Math.min(configResult.config.requestTimeoutMs, deadline - Date.now()));
+    const search = async (verdict) => {
+      const { id, newest, missedAt } = entries.get(verdict.id);
+      const turn = lastTurnOf(newest.text);
+      try {
+        // Sessions with the same last turn can take the first places.
+        const chunks = await client.findInMemory(id, turn.slice(0, SEARCH_CHARS), { maxResults: missedAt ? 50 : 10, timeoutMs });
+        if (chunks.some((text) => text.includes(turn.slice(0, MATCH_CHARS)))) found.push(verdict);
+        else missing.push(entries.get(id));
+      } catch (error) {
+        // When HydraDB refuses the search itself, the status is all there is to go by.
+        if (!isRetryableError(error)) found.push(verdict);
+      }
+    };
+    await Promise.all(finished.slice(at, at + SEARCHES_AT_ONCE).map(search));
+  }
+  if (missing.length) {
+    // When the ledger is busy, the next round tries again.
+    await markMissing(dataDir, ingestScope(configResult.config), missing, 3 * pollMs).catch(() => {});
+  }
+  return found;
+}
+
 /**
  * Read the status of `ids` every `poll_ms` until every one is finished, one has to be sent
- * first, or `timeout_ms` has passed.
+ * first, or `timeout_ms` has passed. A memory that HydraDB can have dropped is finished when search
+ * finds its newest text.
  * @returns { settled: [{ id, seenAt, result, code, message }], unsent: [id] }
  */
-async function pollSources({ dataDir, configResult }, input) {
+async function pollSources(runtime, input) {
+  const { dataDir, configResult } = runtime;
   const deadline = Date.now() + input.timeout_ms;
   const host = process.ppid;
   const settled = [];
@@ -868,12 +919,13 @@ async function pollSources({ dataDir, configResult }, input) {
       // HydraDB refuses to answer for this database: the key, or a database that does not exist.
       return { unavailable: redactSecrets(error.message) };
     }
-    settle(
-      open
-        .filter((id) => statuses.has(id))
-        .map((id) => ({ id, ...judgeStatus(entries.get(id), statuses.get(id), seenAt) }))
-        .filter((verdict) => verdict.result)
-    );
+    const verdicts = open
+      .filter((id) => statuses.has(id))
+      .map((id) => ({ id, ...judgeStatus(entries.get(id), statuses.get(id), seenAt) }))
+      .filter((verdict) => verdict.result);
+    const isUnsure = ({ id, result }) => result === "completed" && entries.get(id)?.newest;
+    settle(verdicts.filter((verdict) => !isUnsure(verdict)));
+    settle(await checkNewest(runtime, verdicts.filter(isUnsure), entries, { deadline, poll_ms: input.poll_ms }));
     const left = deadline - Date.now();
     // When the host process is gone, nobody reads the answer.
     if (!open.length || left <= 0 || process.ppid !== host) return { settled, unsent: [] };
@@ -888,8 +940,8 @@ async function rejectSource({ dataDir, configResult }, session, id, error) {
   dropPart(session, id);
 }
 
-/** Send a queued turn or a part of a session. */
-async function sendSource({ client, configResult, state }, sessionId, id) {
+/** Send a queued turn or a part of a session, by its entry in pending-ingest.json. */
+async function sendSource({ client, configResult, state }, sessionId, { id, resend, newest }) {
   const session = state.sessions[sessionId];
   const pending = session?.pendingCaptures?.find((capture) => capture.sourceId === id);
   if (pending) {
@@ -900,6 +952,10 @@ async function sendSource({ client, configResult, state }, sessionId, id) {
   const part = sessionParts(sessionId, session, configResult.workspaceName).find((candidate) => candidate.id === id);
   if (part && !part.isSaved) {
     await sendPart({ client, configResult }, session, part);
+    return;
+  }
+  if (resend && newest) {
+    await sendSessionText({ client, configResult }, { id, ...newest });
     return;
   }
   // Its text was sent before, or is not kept here any more. The next status read tells.
@@ -913,14 +969,14 @@ async function sendSource({ client, configResult, state }, sessionId, id) {
  */
 async function saveSources({ client, dataDir, configResult }, { session_id: sessionId, ids }) {
   const scope = ingestScope(configResult.config);
-  const unsent = new Set((await readPendingIngest(dataDir, scope)).filter((entry) => entry.unsent).map((entry) => entry.id));
+  const unsent = new Map((await readPendingIngest(dataDir, scope)).filter((entry) => entry.unsent).map((entry) => [entry.id, entry]));
   const state = await readState(dataDir);
   const before = JSON.stringify(state.sessions[sessionId]);
   const retry = [];
   let unavailable;
   for (const id of ids.filter((candidate) => unsent.has(candidate))) {
     try {
-      await sendSource({ client, configResult, state }, sessionId, id);
+      await sendSource({ client, configResult, state }, sessionId, unsent.get(id));
     } catch (error) {
       const message = redactSecrets(error.message);
       if (isRefusedAccount(error)) {
@@ -931,7 +987,7 @@ async function saveSources({ client, dataDir, configResult }, { session_id: sess
         retry.push({ id, message });
         continue;
       }
-      await rejectSource({ dataDir, configResult }, state.sessions[sessionId], id, error);
+      await rejectSource({ dataDir, configResult }, state.sessions[sessionId] ?? {}, id, error);
     }
   }
   if (JSON.stringify(state.sessions[sessionId]) !== before) {

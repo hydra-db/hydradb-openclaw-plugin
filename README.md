@@ -299,7 +299,9 @@ The function does these steps within one time limit:
    runs again too, and is a failure when it still cannot be completed. It then sends the current
    files, also while saving is paused.
 4. It checks the processing status of each saved item in HydraDB every second. An item is done
-   only when its status is `completed`.
+   only when its status is `completed`. When a session was saved again before HydraDB had finished
+   its previous save, the function also searches for its last turn. If search does not find it, the
+   function saves that memory once more and waits for it.
 
 One workspace sync sends at most 25 changed files. The next sync sends the others, and the function
 does not wait for those. `HYDRADB_MAX_FILES_PER_SYNC` changes the limit.
