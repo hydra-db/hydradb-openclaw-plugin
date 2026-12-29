@@ -87,13 +87,11 @@ function earlierContext(messages, prompt, contextWindow) {
   // A retry can have its own prompt as the last message, so only turns with a reply count.
   const lastReply = messages.findLastIndex((m) => m?.role === "assistant")
   const texts = messages.slice(0, lastReply + 1).map((m) => m?.__openclaw?.modelPromptProjection?.text ?? JSON.stringify(m?.content ?? ""))
-  const tokens = Math.max(messages[lastReply]?.usage?.totalTokens ?? 0, Buffer.byteLength(texts.join("") + prompt) / BYTES_PER_TOKEN)
+  // The model's own count, or about 4 bytes per token when it gives none.
+  const tokens = Math.max(messages[lastReply]?.usage?.totalTokens ?? 0, Buffer.byteLength(texts.join("") + prompt) / 4)
   if (!(tokens < Math.min(contextWindow / 2, 140_000))) return ""
   return texts.flatMap((text) => text.match(/<hydradb-context>[\s\S]*?<\/hydradb-context>/g) ?? []).join("\n")
 }
-
-// A low estimate, so that the count above is not too small.
-const BYTES_PER_TOKEN = 3
 
 /**
  * OpenClaw plugin entry: registers typed hooks over the shared HydraDB engine.

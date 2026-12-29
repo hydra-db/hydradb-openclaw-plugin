@@ -404,7 +404,7 @@ describe("capture", { concurrency: 8 }, () => {
       assert.equal(await recall([{ role: "user", content: "A summary of the conversation so far." }, reply(10)]), context, "after a compaction");
       assert.equal(await recall([kept(context)]), context, "the prompt sent again");
       assert.equal(await recall([kept(context), reply(110_000)]), context, "OpenClaw can compact before this request");
-      assert.equal(await recall([kept(context), reply(10), { role: "user", content: "log line ".repeat(35_000) }, reply(10)]), context, "the same without a token count");
+      assert.equal(await recall([kept(context), reply(10), { role: "user", content: "log line ".repeat(50_000) }, reply(10)]), context, "the same without a token count");
       assert.equal(await recall([kept(context), reply(145_000)], 1_000_000), context, "a long session after a pause");
       assert.equal(await recall([kept(context), reply(10)], null), context, "a window of unknown size");
       answer("The freeze moved to Monday.");

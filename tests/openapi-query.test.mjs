@@ -220,11 +220,25 @@ test("headings in stored text do not split a result", async () => {
   assert.equal(await promptBlock(found({ doc: doc("B") }), { earlierContext }), await promptBlock(found({ doc: doc("B") })));
 });
 
+test("a part of the answer that is not recognised is never lost", async () => {
+  const freeze = "Freeze starts on Friday.";
+  const sources = "\n## Sources\n\nThe documents the results above came from, each listed once.\n\n1. **freeze** (memory, id: freeze) · updated 2026-12-29\n";
+  const withSources = (text) => ({ ...found({ freeze }), llm_prompt: found({ freeze }).llm_prompt + sources + text });
+  const earlierContext = await promptBlock(withSources(""));
+  assert.equal(await promptBlock(withSources(""), { earlierContext }), "");
+  assert.match(await promptBlock(withSources("\nThe codeword is HERON-77.\n"), { earlierContext }), /HERON-77/);
+  for (const start of ["### 1. rota\n- **Relevance:** -0.05\n", "### R1. rota\n"]) {
+    const { chunks, llm_prompt } = found({ freeze });
+    const other = `${start}\n**Original content:**\nLee has the rota.\n\n---\n\n`;
+    assert.match(await promptBlock({ chunks, llm_prompt: llm_prompt.replace("### 1. freeze", `${other}### 2. freeze`) }, { earlierContext }), /Lee has the rota/, start);
+  }
+});
+
 test("a session memory whose turn count alone changed is not added again", async () => {
   const session = (turns) => `# OpenClaw session\n\nsession_id: s1\nturn_count: ${turns}\n\n## Turn 1\n\n### User\nThe codeword is heron.`;
-  const earlierContext = await promptBlock(answer([session(1)]));
-  assert.equal(await promptBlock(answer([session(12)]), { earlierContext }), "");
-  assert.match(await promptBlock(answer([`${session(2)}\n\n## Turn 2\n\n### User\nAnd the backup is otter.`]), { earlierContext }), /heron[\s\S]*otter/);
+  const earlierContext = await promptBlock(found({ s1: session(1) }));
+  assert.equal(await promptBlock(found({ s1: session(12) }), { earlierContext }), "");
+  assert.match(await promptBlock(found({ s1: `${session(2)}\n\n## Turn 2\n\n### User\nAnd the backup is otter.` }), { earlierContext }), /heron[\s\S]*otter/);
 });
 
 test("a fact is not added again with another label, relevance or citation", async () => {
@@ -239,13 +253,16 @@ test("a fact is not added again with another label, relevance or citation", asyn
 });
 
 test("an answer computed for this query and a warning stay when every result is known", async () => {
-  const earlierContext = await promptBlock(answer(["Freeze starts on Friday."]));
+  const earlierContext = await promptBlock(found({ freeze: "Freeze starts on Friday." }));
   for (const section of ["## Table query\n\n| total |\n| --- |\n| 7 |", "## Code search\n\nAnswers from searching the connected code repositories.\n\nSee deploy.go."]) {
-    const { chunks, llm_prompt } = answer(["Freeze starts on Friday."]);
+    const { chunks, llm_prompt } = found({ freeze: "Freeze starts on Friday." });
     assert.ok((await promptBlock({ chunks, llm_prompt: `${llm_prompt}\n${section}` }, { earlierContext })).includes(section), section);
     assert.ok((await promptBlock({ chunks: [], llm_prompt: `${HEAD}${section}` }, { earlierContext })).includes(section), section);
   }
-  const context = await promptBlock({ ...answer(["Freeze starts on Friday."]), warnings: [{ code: "PARTIAL" }] }, { earlierContext });
+  const { chunks, llm_prompt } = found({ freeze: "Freeze starts on Friday." });
+  const table = "| total |\n| --- |\n| 7 |\n\n";
+  assert.ok((await promptBlock({ chunks, llm_prompt: llm_prompt.replace(HEAD, HEAD + table) }, { earlierContext })).includes(table), "a table before the results");
+  const context = await promptBlock({ ...found({ freeze: "Freeze starts on Friday." }), warnings: [{ code: "PARTIAL" }] }, { earlierContext });
   assert.match(context, /PARTIAL/);
   assert.doesNotMatch(context, /Freeze/);
 });

@@ -106,6 +106,9 @@ const PARTS = new RegExp(`^(?=${RESULT_START}|${SECTION_START})`, "m");
 const BLOCK_PARTS = new RegExp(`^(?=${RESULT_START}|${SECTION_START}|=== (?:MEMORY|KNOWLEDGE) |</hydradb-context>)`, "m");
 const RESULT = new RegExp(`^${RESULT_START}`);
 const FACTS = /^## (?:Related|Temporal) facts\n/;
+// The two sections that say nothing new on their own: the start of the results, and the list of
+// their sources. With any other line they have something that was not recognised.
+const RESULTS_ONLY = /^## (?:Results\n\n.*|Sources\n\n.*\n\n(?:\d+\. \*\*.*(?:\n|$))+)$/;
 
 // What stays the same when another search returns the same result: not its number, its relevance and
 // the time of its last save, nor the turn count in a session memory.
@@ -146,8 +149,8 @@ function onlyNew(result, earlierContext) {
       leftOut ||= newFacts.length < facts.length;
       return newFacts.length ? heading + newFacts.join("") : "";
     }
-    // Any other section answers this query. The list of sources only describes the results.
-    hasNew ||= /^## (?!Results\n|Sources\n)/m.test(part);
+    // Any other section, and a table before the first one, answers this query.
+    hasNew ||= part.startsWith("## ") ? !RESULTS_ONLY.test(part.trim()) : /^(?:## |\|)/m.test(part);
     return part;
   });
   if (!hasNew) return { warnings: result.warnings };
