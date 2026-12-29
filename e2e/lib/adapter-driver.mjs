@@ -1,8 +1,9 @@
 // Loads the plugin's JS shim the way its host does, hands it a fake host that records what the
 // shim registers, and fires the handlers a plan names, in one process, so a shim that keeps state
 // between events keeps it here too. Reads the plan as JSON on stdin and prints one JSON line:
-// { registered, steps: [{ fire, result, spawned, error }] }. `spawned` lists the engine
-// subcommands the shim started, read from the log the bash shim on PATH appends to.
+// { registered, methods, steps: [{ fire, result, spawned, error }] }. `spawned` lists the engine
+// subcommands the shim started, read from the log the bash shim on PATH appends to. A step with
+// `background` is not awaited; a later `{ join: true }` step waits for every one of them.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -37,15 +38,29 @@ const KINDS = {
     };
   },
 
-  // OpenClaw: the default export `hydradb(api)` registers `api.on(event, handler)`.
-  async openclaw(root, file, config) {
+  // OpenClaw: the default export `hydradb(api)` registers `api.on(event, handler)` and, on a
+  // host that has it, `api.registerGatewayMethod(name, handler)`. `gateway: false` is a host
+  // without gateway methods.
+  async openclaw(root, file, config, { gateway = true } = {}) {
     const plugin = await import(pathToFileURL(path.join(root, file)).href);
     const handlers = {};
-    plugin.default({ config, on: (name, handler) => (handlers[name] = handler) });
+    const methods = {};
+    plugin.default({
+      config,
+      on: (name, handler) => (handlers[name] = handler),
+      ...(gateway ? { registerGatewayMethod: (name, handler, opts) => (methods[name] = { handler, scope: opts?.scope }) } : {})
+    });
     const ctx = (data) => ({ sessionId: data.sessionId, agentId: "main" });
     return {
       registered: Object.keys(handlers),
+      methods: Object.fromEntries(Object.entries(methods).map(([name, method]) => [name, { scope: method.scope }])),
       fire: {
+        // { method, params } -> what the method passed to respond(ok, payload, error).
+        gateway: async (data) => {
+          let reply;
+          await methods[data.method].handler({ params: data.params, respond: (ok, payload, error) => (reply = { ok, payload, error }), client: null, context: {}, req: {} });
+          return reply;
+        },
         session_start: async (data) => handlers.session_start({ sessionId: data.sessionId }, ctx(data)),
         before_prompt_build: async (data) => {
           const result = await handlers.before_prompt_build({ prompt: data.prompt, messages: [] }, ctx(data));
@@ -98,24 +113,41 @@ const engineRunner = fs.existsSync(runnerFile) ? await import(pathToFileURL(runn
 const spawnLog = process.env.E2E_SPAWN_LOG;
 const spawned = () => (fs.existsSync(spawnLog) ? fs.readFileSync(spawnLog, "utf8").split("\n").filter(Boolean) : []);
 
-const shim = await KINDS[plan.kind](plan.root, plan.file, plan.config || {});
+const shim = await KINDS[plan.kind](plan.root, plan.file, plan.config || {}, plan.host || {});
 const steps = [];
-for (const step of plan.steps) {
-  if (step.write) {
-    fs.mkdirSync(path.dirname(step.write), { recursive: true });
-    fs.writeFileSync(step.write, step.content, "utf8");
-    continue;
-  }
-  const before = spawned().length;
-  const entry = { fire: step.fire };
+const background = [];
+async function fire(step, entry) {
   try {
     const result = await shim.fire[step.fire](step.data || {});
     entry.result = result === undefined ? null : JSON.parse(JSON.stringify(result));
   } catch (error) {
     entry.error = String(error?.message || error);
   }
+}
+for (const step of plan.steps) {
+  if (step.write) {
+    fs.mkdirSync(path.dirname(step.write), { recursive: true });
+    fs.writeFileSync(step.write, step.content, "utf8");
+    continue;
+  }
+  if (step.join) {
+    await Promise.all(background.splice(0));
+    continue;
+  }
+  if (step.sleepMs) {
+    await new Promise((resolve) => setTimeout(resolve, step.sleepMs));
+    continue;
+  }
+  const before = spawned().length;
+  const entry = { fire: step.fire };
+  steps.push(entry);
+  if (step.background) {
+    background.push(fire(step, entry));
+    continue;
+  }
+  await fire(step, entry);
   await engineRunner?.whenIdle();
   entry.spawned = spawned().slice(before);
-  steps.push(entry);
 }
-process.stdout.write(`${JSON.stringify({ registered: shim.registered, steps })}\n`);
+await Promise.all(background);
+process.stdout.write(`${JSON.stringify({ registered: shim.registered, methods: shim.methods, steps })}\n`);

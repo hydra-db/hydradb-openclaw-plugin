@@ -286,12 +286,12 @@ export function runHook(sandbox, subcommand, input, options = {}) {
  * `bash` first on PATH logs each engine subcommand the shim starts. Returns the run with its
  * parsed `output`: { registered, steps: [{ fire, result, spawned, error }] }.
  */
-export async function runAdapter(sandbox, steps, { config = {}, env = {}, timeoutMs = 180000 } = {}) {
+export async function runAdapter(sandbox, steps, { config = {}, env = {}, timeoutMs = 180000, host } = {}) {
   const bin = path.join(sandbox.base, "bin");
   const log = path.join(sandbox.base, `spawned-${randomId()}.log`);
   await fs.mkdir(bin, { recursive: true });
   await fs.writeFile(path.join(bin, "bash"), `#!/bin/sh\nprintf '%s\\n' "$2" >> "$E2E_SPAWN_LOG"\nexec /bin/bash "$@"\n`, { mode: 0o755 });
-  const plan = { kind: HOST.adapter.kind, root: PLUGIN_ROOT, file: HOST.adapter.file, config, steps };
+  const plan = { kind: HOST.adapter.kind, root: PLUGIN_ROOT, file: HOST.adapter.file, config, host, steps };
   const run = await runPluginProcess([], {
     cwd: sandbox.workspace,
     env: sandbox.env({ PATH: `${bin}:${process.env.PATH || "/usr/bin:/bin"}`, E2E_SPAWN_LOG: log, ...env }),

@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, test } from "node:test";
 
@@ -533,6 +534,275 @@ describe("adapter handlers", { skip: HOST.adapter ? false : "this host loads no 
       const queries = sim.requests.filter((request) => request.family === "query");
       assert.ok(queries.length > 0, "the engine sent no query with the config's credentials");
       assert.ok(queries.every((request) => request.json?.database === "config-db"), "the query did not use the config's database");
+    })
+  );
+});
+
+// ---- gateway methods: memory.setCapture and memory.awaitIngestion ----------------------
+
+describe("gateway methods", { skip: HOST.adapter?.kind === "openclaw" ? false : "only the OpenClaw shim has gateway methods", concurrency: 8 }, () => {
+  const FAST = { HYDRADB_AWAIT_POLL_MS: "50", HYDRADB_AWAIT_TURN_GRACE_MS: "600" };
+  const HINT = "plugins.entries.hydradb.hooks.allowConversationAccess: true";
+  const gateway = (method, params, extra = {}) => ({ fire: "gateway", data: { method, params }, ...extra });
+  const setCapture = (enabled) => gateway("memory.setCapture", { enabled });
+  const awaitIngestion = (params = { timeoutMs: 5000 }, extra) => gateway("memory.awaitIngestion", params, extra);
+  const prompt = (sessionId, text) => ({ fire: "before_prompt_build", data: { sessionId, prompt: text } });
+  const agentEnd = (sessionId, text, reply) => ({ fire: "agent_end", data: { sessionId, prompt: text, reply } });
+  const turn = (sessionId, text, reply) => [prompt(sessionId, text), agentEnd(sessionId, text, reply)];
+  const sent = (sim) => JSON.stringify(sim.requests.filter((request) => request.family === "ingest").map((request) => JSON.parse(request.form.memories || request.form.app_knowledge || "[]")));
+  const replies = (run) => run.output.steps.filter((step) => step.fire === "gateway").map((step) => step.result);
+  const P1 = "What did we decide about the payments deploy window?";
+  const R1 = "We moved the payments deploy window to Tuesday afternoon.";
+
+  async function gatewayRun(sb, steps, options) {
+    const run = await runAdapter(sb, steps, options);
+    assertNoKey(run);
+    for (const step of run.output.steps) assert.equal(step.error, undefined, `${step.fire} threw: ${step.error}`);
+    covered.add("cmd:await-ingestion");
+    return run;
+  }
+
+  test("capture is on by default, and both methods are registered for operator.write", async () =>
+    isolated("gw-default", FAST, async ({ sim, sb }) => {
+      const run = await gatewayRun(sb, [...turn("g1", P1, R1), awaitIngestion()]);
+      assert.deepEqual(run.output.methods, { "memory.setCapture": { scope: "operator.write" }, "memory.awaitIngestion": { scope: "operator.write" } });
+      assert.deepEqual(run.output.steps[1].spawned, ["stop"]);
+      assert.ok(sent(sim).includes(R1), "the turn was not saved");
+      const [reply] = replies(run);
+      assert.equal(reply.ok, true);
+      assert.deepEqual({ ...reply.payload, waitedMs: 0 }, { ok: true, status: "completed", message: "Ingestion successful", pending: 0, completed: 1, failed: 0, errors: [], waitedMs: 0 });
+    })
+  );
+
+  test("capture off stops turn capture, session sync and file sync, and recall still runs", async () =>
+    isolated("gw-off", FAST, async ({ sim, sb }) => {
+      await sb.writeFile("CLAUDE.md", "# Project\nDeploys go out on Tuesday afternoons.\n");
+      const filePath = path.join(sb.workspace, "docs/edited.md");
+      const run = await gatewayRun(sb, [
+        setCapture(false),
+        { fire: "session_start", data: { sessionId: "g2" } },
+        prompt("g2", P1),
+        { write: filePath, content: "# Edited\nThe release train leaves on Thursdays.\n" },
+        { fire: "after_tool_call", data: { sessionId: "g2", filePath } },
+        agentEnd("g2", P1, R1)
+      ]);
+      assert.deepEqual(replies(run)[0].payload, { ok: true, enabled: false, previous: true });
+      assert.deepEqual(run.output.steps.map((step) => [step.fire, step.spawned]), [
+        ["gateway", []],
+        ["session_start", []],
+        ["before_prompt_build", ["user-prompt-submit"]],
+        ["after_tool_call", []],
+        ["agent_end", []]
+      ]);
+      assert.match(run.output.steps[2].result.context, /hydradb-context/, "recall stopped with capture");
+      assert.equal(sim.count("ingest"), 0, "something was saved with capture off");
+      assert.equal((await sb.state()).sessions.g2.pendingPrompt, "", "the prompt was kept for a later capture");
+    })
+  );
+
+  test("setCapture(false) right after a reply still saves that turn", async () =>
+    isolated("gw-off-late", FAST, async ({ sim, sb }) => {
+      const run = await gatewayRun(sb, [prompt("g3", P1), setCapture(false), agentEnd("g3", P1, R1), awaitIngestion()]);
+      assert.ok(sent(sim).includes(R1), "the last turn before capture went off was lost");
+      assert.equal(replies(run)[1].payload.status, "completed");
+    })
+  );
+
+  for (const mode of ["session-upsert", "both"]) {
+    test(`setCapture(true) right after a question does not save it, then or in a later save of the session (${mode})`, async () =>
+      isolated("gw-on-late", { ...FAST, HYDRADB_CAPTURE_MODE: mode }, async ({ sim, sb }) => {
+        const question = "Question asked while capture was off, about the ledger.";
+        const answer = "Answer given while capture was off, about the ledger.";
+        await gatewayRun(sb, [setCapture(false), prompt("g4", question), setCapture(true), agentEnd("g4", question, answer), ...turn("g4", P1, R1), awaitIngestion()]);
+        const body = sent(sim);
+        assert.ok(body.includes(R1), "the turn after capture came back on was not saved");
+        assert.ok(!body.includes(question) && !body.includes(answer), "the turn whose prompt was built with capture off was saved");
+      })
+    );
+  }
+
+  test("bad params are INVALID_REQUEST with the expected shape; setCapture is idempotent", async () =>
+    isolated("gw-params", FAST, async ({ sb }) => {
+      const bad = [
+        ["memory.setCapture", undefined],
+        ["memory.setCapture", {}],
+        ["memory.setCapture", { enabled: "yes" }],
+        ["memory.setCapture", { enabled: true, extra: 1 }],
+        ["memory.setCapture", [true]],
+        ["memory.awaitIngestion", { timeoutMs: 0 }],
+        ["memory.awaitIngestion", { timeoutMs: -5 }],
+        ["memory.awaitIngestion", { timeoutMs: 1.5 }],
+        ["memory.awaitIngestion", { timeoutMs: "1000" }],
+        ["memory.awaitIngestion", "soon"]
+      ];
+      const run = await gatewayRun(sb, [...bad.map(([method, params]) => gateway(method, params)), setCapture(true), setCapture(true), awaitIngestion({ timeoutMs: 2000, unknown: 1 })]);
+      const results = replies(run);
+      bad.forEach(([method, params], i) => {
+        assert.equal(results[i].ok, false, `${method} ${JSON.stringify(params)} was accepted`);
+        assert.equal(results[i].error.code, "INVALID_REQUEST");
+        assert.match(results[i].error.message, method === "memory.setCapture" ? /\{ "enabled": true \}/ : /"timeoutMs"/);
+      });
+      assert.deepEqual(results.slice(-3, -1).map((result) => result.payload), [{ ok: true, enabled: true, previous: true }, { ok: true, enabled: true, previous: true }]);
+      assert.equal(results.at(-1).payload.status, "completed", "an unknown key was not ignored");
+    })
+  );
+
+  test("await answers completed only once every id is completed, not at graph_creation", async () =>
+    isolated("gw-graph", FAST, async ({ sim, sb }) => {
+      let reads = 0;
+      sim.setStatus(() => (++reads <= 3 ? { indexing_status: "graph_creation" } : {}));
+      const run = await gatewayRun(sb, [...turn("g6", P1, R1), awaitIngestion()]);
+      assert.equal(replies(run)[0].payload.status, "completed");
+      assert.ok(sim.count("status") >= 4, `answered after ${sim.count("status")} status reads`);
+    })
+  );
+
+  test("a timeout reports what is pending, and the next call finishes the job", async () =>
+    isolated("gw-timeout", FAST, async ({ sim, sb }) => {
+      sim.setStatus(() => ({ indexing_status: "processing" }));
+      const first = replies(await gatewayRun(sb, [...turn("g7", P1, R1), awaitIngestion({ timeoutMs: 600 })]))[0].payload;
+      assert.deepEqual([first.ok, first.status, first.pending], [false, "timeout", 1]);
+      assert.match(first.message, /call memory\.awaitIngestion again/i);
+      sim.setStatus(() => ({}));
+      // A new gateway process: what is pending is kept on disk.
+      const next = replies(await gatewayRun(sb, [awaitIngestion()]))[0].payload;
+      assert.deepEqual([next.status, next.completed, next.pending], ["completed", 1, 0]);
+    })
+  );
+
+  test("an errored id is failed with its id and code, and is not reported again", async () =>
+    isolated("gw-errored", FAST, async ({ sim, sb }) => {
+      sim.setStatus(() => ({ indexing_status: "errored", error_code: "E1002", error_message: "the parser rejected the content" }));
+      const [first, second] = replies(await gatewayRun(sb, [...turn("g8", P1, R1), awaitIngestion(), awaitIngestion()]));
+      assert.deepEqual([first.payload.ok, first.payload.status, first.payload.failed, first.payload.pending], [false, "failed", 1, 0]);
+      assert.deepEqual(first.payload.errors, [{ id: "claude-session:g8:memory", code: "E1002", message: "the parser rejected the content" }]);
+      assert.deepEqual([second.payload.status, second.payload.failed, second.payload.completed], ["completed", 0, 0]);
+    })
+  );
+
+  test("FILE_NOT_FOUND right after the ingest counts as pending, and later as failed", async () =>
+    isolated("gw-notfound", FAST, async ({ sim, sb }) => {
+      sim.setStatus(() => ({ indexing_status: "errored", error_code: "FILE_NOT_FOUND", message: "ID not found" }));
+      const first = replies(await gatewayRun(sb, [...turn("g9", P1, R1), awaitIngestion({ timeoutMs: 500 })]))[0].payload;
+      assert.deepEqual([first.status, first.pending], ["timeout", 1]);
+      const file = path.join(sb.dataDir, "pending-ingest.json");
+      const entries = JSON.parse(await fs.readFile(file, "utf8"));
+      await fs.writeFile(file, JSON.stringify(entries.map((entry) => ({ ...entry, acceptedAt: new Date(Date.now() - 60000).toISOString() }))));
+      const next = replies(await gatewayRun(sb, [awaitIngestion()]))[0].payload;
+      assert.deepEqual([next.status, next.errors.map((error) => error.code)], ["failed", ["FILE_NOT_FOUND"]]);
+    })
+  );
+
+  for (const mode of ["session-upsert", "turn"]) {
+    test(`a save that failed is retried by await (${mode})`, async () =>
+      isolated("gw-retry", { ...FAST, HYDRADB_CAPTURE_MODE: mode }, async ({ sim, sb }) => {
+        sim.setResult("ingest", "500", 1);
+        const run = await gatewayRun(sb, [...turn("g10", P1, R1), awaitIngestion()]);
+        const reply = replies(run)[0].payload;
+        assert.equal(sim.count("ingest"), 2, "the failed save was not sent again");
+        assert.deepEqual([reply.status, reply.completed], ["completed", 1]);
+        const session = (await sb.state()).sessions.g10;
+        if (mode === "turn") assert.deepEqual(session.pendingCaptures, []);
+        else assert.ok(session.lastSessionTranscriptHash, "the session save is not recorded");
+      })
+    );
+  }
+
+  test("a save that still fails is reported as failed", async () =>
+    isolated("gw-retry-fail", { ...FAST, HYDRADB_CAPTURE_MODE: "turn" }, async ({ sim, sb }) => {
+      sim.setResult("ingest", "500");
+      const reply = replies(await gatewayRun(sb, [...turn("g11", P1, R1), awaitIngestion()]))[0].payload;
+      assert.deepEqual([reply.status, reply.pending, reply.errors.map((error) => error.code)], ["failed", 0, ["SAVE_FAILED"]]);
+      assert.match(reply.errors[0].id, /^claude-turn:g11:/);
+      assert.match(reply.errors[0].message, /500/);
+    })
+  );
+
+  test("a turn whose agent_end never comes is reported once, with the allowConversationAccess hint", async () =>
+    isolated("gw-noend", FAST, async ({ sb }) => {
+      const [first, second] = replies(await gatewayRun(sb, [prompt("g12", P1), awaitIngestion(), awaitIngestion()]));
+      assert.deepEqual([first.payload.status, first.payload.failed], ["failed", 1]);
+      assert.equal(first.payload.errors[0].code, "AGENT_END_MISSING");
+      assert.ok(first.payload.errors[0].message.includes(HINT), first.payload.errors[0].message);
+      assert.ok(first.payload.message.includes(HINT));
+      assert.equal(second.payload.status, "completed");
+    })
+  );
+
+  test("await waits for a turn whose agent_end arrives during the wait", async () =>
+    isolated("gw-open", FAST, async ({ sim, sb }) => {
+      const run = await gatewayRun(sb, [prompt("g13", P1), awaitIngestion(undefined, { background: true }), { sleepMs: 200 }, agentEnd("g13", P1, R1), { join: true }]);
+      const reply = run.output.steps[1].result.payload;
+      assert.deepEqual([reply.status, reply.completed], ["completed", 1]);
+      assert.ok(sent(sim).includes(R1));
+    })
+  );
+
+  test("a status read that fails with 503 is retried until it answers", async () =>
+    isolated("gw-503", FAST, async ({ sim, sb }) => {
+      sim.setResult("status", "503", 2);
+      const reply = replies(await gatewayRun(sb, [...turn("g14", P1, R1), awaitIngestion()]))[0].payload;
+      assert.deepEqual([reply.status, reply.completed], ["completed", 1]);
+      assert.equal(sim.count("status"), 3);
+    })
+  );
+
+  for (const result of ["401", "403"]) {
+    test(`a ${result} from the status read is an UNAVAILABLE RPC error`, async () =>
+      isolated("gw-auth", FAST, async ({ sim, sb }) => {
+        sim.setResult("status", result);
+        const reply = replies(await gatewayRun(sb, [...turn("g15", P1, R1), awaitIngestion()]))[0];
+        assert.equal(reply.ok, false);
+        assert.equal(reply.error.code, "UNAVAILABLE");
+        assert.match(reply.error.message, new RegExp(result));
+      })
+    );
+  }
+
+  test("not configured is an UNAVAILABLE RPC error", async () =>
+    isolated("gw-unconfigured", { ...FAST, HYDRADB_API_KEY: "" }, async ({ sb }) => {
+      const reply = replies(await gatewayRun(sb, [awaitIngestion()]))[0];
+      assert.deepEqual([reply.ok, reply.error.code], [false, "UNAVAILABLE"]);
+      assert.match(reply.error.message, /not configured/);
+    })
+  );
+
+  test("two concurrent calls both finish", async () =>
+    isolated("gw-concurrent", FAST, async ({ sim, sb }) => {
+      let reads = 0;
+      sim.setStatus(() => (++reads <= 4 ? { indexing_status: "processing" } : {}));
+      const run = await gatewayRun(sb, [...turn("g16", P1, R1), awaitIngestion(undefined, { background: true }), awaitIngestion(undefined, { background: true }), { join: true }]);
+      const [a, b] = run.output.steps.slice(2).map((step) => step.result.payload);
+      assert.deepEqual([a.status, b.status], ["completed", "completed"]);
+      assert.ok(a.completed + b.completed >= 1);
+    })
+  );
+
+  test("nothing to wait for answers completed without a status read", async () =>
+    isolated("gw-nothing", FAST, async ({ sim, sb }) => {
+      const reply = replies(await gatewayRun(sb, [awaitIngestion()]))[0].payload;
+      assert.deepEqual([reply.ok, reply.status, reply.pending, reply.completed], [true, "completed", 0, 0]);
+      assert.equal(sim.count("status"), 0);
+    })
+  );
+
+  test("ids from workspace sync and notes are waited for, from the one place ingests are recorded", async () =>
+    isolated("gw-sources", FAST, async ({ sim, sb }) => {
+      await sb.writeFile("CLAUDE.md", "# Project\nDeploys go out on Tuesday afternoons.\n");
+      assert.equal((await sb.run(["ingest", "--note", "The deploy window is Tuesday afternoon."])).code, 0);
+      const reply = replies(await gatewayRun(sb, [{ fire: "session_start", data: { sessionId: "g17" } }, awaitIngestion()]))[0].payload;
+      const polled = sim.requests.filter((request) => request.family === "status").flatMap((request) => request.query.ids.split(","));
+      assert.ok(polled.some((id) => id.startsWith("manual-memory:")), `the note was not waited for: ${polled}`);
+      assert.ok(polled.some((id) => id.startsWith("claude-file:")), `the synced file was not waited for: ${polled}`);
+      assert.deepEqual([reply.status, reply.completed], ["completed", 2]);
+    })
+  );
+
+  test("a host without registerGatewayMethod loads the plugin as before", async () =>
+    isolated("gw-nohost", {}, async ({ sb }) => {
+      const run = await runAdapter(sb, [], { host: { gateway: false } });
+      assert.deepEqual([...run.output.registered].sort(), Object.keys(HOST.adapter.registrations).sort());
+      assert.deepEqual(run.output.methods, {});
     })
   );
 });

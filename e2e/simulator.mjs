@@ -18,7 +18,8 @@ const FIXTURES = JSON.parse(
 export const FAMILIES = {
   ingest: { method: "POST", path: "/context/ingest", write: true },
   query: { method: "POST", path: "/query", write: false },
-  delete: { method: "DELETE", path: "/context", write: true }
+  delete: { method: "DELETE", path: "/context", write: true },
+  status: { method: "GET", path: "/context/status", write: false }
 };
 
 /** Simulated results. `ambiguous` ones leave a client unable to know whether a write landed. */
@@ -49,8 +50,11 @@ function familyOf(method, pathname) {
   return Object.entries(FAMILIES).find(([, family]) => family.method === method && family.path === pathname)?.[0];
 }
 
+// The recorder captured no status route; its errors reuse the query route's recorded envelope.
+const recorded = (family) => FIXTURES.families[family] || FIXTURES.families.query;
+
 function derivedError(family, result) {
-  const template = clone(FIXTURES.families[family]["401"]);
+  const template = clone(recorded(family)["401"]);
   template.status = result.status;
   template.headers = { "content-type": template.headers["content-type"], ...(result.headers || {}) };
   template.body.error = { code: result.code, message: result.message };
@@ -59,6 +63,17 @@ function derivedError(family, result) {
 }
 
 function okResponse(family, request, overrides) {
+  if (family === "status") {
+    const ids = String(request.query.ids || "").split(",").filter(Boolean);
+    const statuses = ids.map((id) => ({
+      id,
+      indexing_status: "completed",
+      error_code: "",
+      message: "Processing status retrieved successfully",
+      ...overrides.status?.(id)
+    }));
+    return { status: 200, headers: {}, body: { success: true, data: { statuses }, error: null, meta: { request_id: "sim" } } };
+  }
   if (family === "query") {
     const kind = request.json?.type === "knowledge" ? "knowledge" : "memory";
     const response = clone(FIXTURES.families.query[`ok_${kind}`]);
@@ -150,7 +165,8 @@ export async function startSimulator({ slowMs = 3500 } = {}) {
     request.family = family;
     requests.push(request);
 
-    const resultName = family ? plan[family] : undefined;
+    const resultName = family ? plan[family]?.name : undefined;
+    if (resultName && plan[family].times != null && --plan[family].times <= 0) delete plan[family];
     const send = ({ status, headers, body }) => {
       if (res.destroyed) {
         return;
@@ -187,7 +203,7 @@ export async function startSimulator({ slowMs = 3500 } = {}) {
         send(emptyListResponse(family, request));
         return;
       default:
-        send(result.recorded ? clone(FIXTURES.families[family][resultName]) : derivedError(family, result));
+        send(result.recorded ? clone(recorded(family)[resultName]) : derivedError(family, result));
     }
   });
   server.on("connection", (socket) => {
@@ -201,13 +217,20 @@ export async function startSimulator({ slowMs = 3500 } = {}) {
   return {
     url: `http://127.0.0.1:${port}`,
     requests,
-    /** Answer `family` with the named result from RESULTS, or the recorded good answer when null. */
-    setResult(family, resultName) {
+    /**
+     * Answer `family` with the named result from RESULTS, or the recorded good answer when null;
+     * with `times`, only that many requests get it.
+     */
+    setResult(family, resultName, times) {
       if (resultName == null) {
         delete plan[family];
       } else {
-        plan[family] = resultName;
+        plan[family] = { name: resultName, times };
       }
+    },
+    /** `status(id)` returns the fields that override a status entry's `indexing_status: "completed"`. */
+    setStatus(status) {
+      overrides.status = status;
     },
     /** Serve these chunks for good queries of one kind ("memory" or "knowledge"). */
     setQueryChunks(kind, chunks) {

@@ -225,6 +225,34 @@ test("background runs with no lane start at once", async () => {
   assert.ok(Date.now() - started < 1100, `two 0.6 s runs took ${Date.now() - started} ms`);
 });
 
+test("an awaited run with its own time limit outlives the recall limit", async () => {
+  const { createEngineRunner } = await runnerModule();
+  const fake = fakeRunner();
+  const runner = createEngineRunner({
+    runner: fake.script,
+    env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "0.6" }),
+    recallTimeoutMs: 200
+  });
+  assert.match(await runner.run("await-ingestion", "long", { timeoutMs: 5000 }), /ctx for long/);
+  assert.equal(await runner.run("await-ingestion", "short", { timeoutMs: 100 }), "");
+});
+
+test("settled() waits for the background runs asked for before it, and only those", async () => {
+  const { createEngineRunner, whenIdle } = await runnerModule();
+  const fake = fakeRunner();
+  const runner = createEngineRunner({ runner: fake.script, env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "0.4" }) });
+  runner.start("stop", "before", { lane: "turn:e" });
+  const settled = runner.settled();
+  runner.start("stop", "after", { lane: "turn:e" });
+  const awaited = runner.run("await-ingestion", "awaited", { timeoutMs: 5000 });
+  await settled;
+  const ended = readLog(fake.log).filter((line) => line.startsWith("end"));
+  assert.ok(ended.includes("end stop before"), "settled() resolved before the earlier run ended");
+  assert.ok(!ended.includes("end stop after"), "settled() waited for a run asked for after it");
+  await awaited;
+  await whenIdle();
+});
+
 // ---- parallel sessions -------------------------------------------------------------------
 
 test("parallel writers to state.json lose no session's turns", async () => {
