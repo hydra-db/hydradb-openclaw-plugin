@@ -9,10 +9,15 @@ The plugin does three things:
 - It saves each completed conversation turn as memory.
 - It syncs the Markdown documents in your workspace into HydraDB.
 
-The plugin also adds two OpenClaw gateway methods, so that a script can control the memory:
+The plugin also has three functions that control what is saved:
 
-- `memory.awaitIngestion` waits until HydraDB has finished processing everything the plugin saved.
-- `memory.setCapture` turns saving off and on.
+- `hydradb.ingestion.pause()` stops saving.
+- `hydradb.ingestion.resume()` starts saving again.
+- `hydradb.ingestion.awaitCompletion()` waits until HydraDB has finished processing everything the
+  plugin saved.
+
+A script runs them through two OpenClaw gateway methods, `memory.setCapture` and
+`memory.awaitIngestion`. [HydraDB functions](#hydradb-functions) describes them in full.
 
 ## How it works
 
@@ -37,12 +42,12 @@ The workspace is the folder in which the gateway was started. The sync uploads t
 documents of that folder, so start the gateway in your project and not in your home folder.
 
 HydraDB processes saved memory after it accepts it. A saved turn can take some time to become
-searchable, and longer to be fully processed. The `memory.awaitIngestion` method waits for that
+searchable, and longer to be fully processed. `hydradb.ingestion.awaitCompletion()` waits for that
 processing to finish.
 
-Capture is on when the gateway starts. When you turn capture off with `memory.setCapture`, the
-plugin stops everything it saves by itself: turn capture, the workspace sync at session start,
-and the file sync after tool calls. Recall keeps working. A skill that you run yourself, such as
+Saving is on when the gateway starts. `hydradb.ingestion.pause()` stops everything the plugin
+saves by itself: the turns, the workspace sync at session start, and the file sync after tool
+calls. Recall keeps working. A skill that you run yourself, such as
 `ingest`, still saves.
 
 ## Prerequisites
@@ -205,35 +210,30 @@ The plugin ships these skills for manual work:
 - `setup` helps you create or fix the plugin configuration.
 - `last-recall` shows what the last recall added to the prompt.
 
-### Control capture and wait for ingestion
+### Pause saving and wait for ingestion
 
-A script can control the plugin through the gateway. Call
-`memory.setCapture` to stop saving while you ask questions that must not become memory. Call
-`memory.awaitIngestion` to wait until HydraDB has processed what the plugin saved, so that your
-next question can find it.
+A script can control the plugin through the gateway. Run `hydradb.ingestion.pause()` to stop
+saving while you ask questions that must not become memory. Run
+`hydradb.ingestion.awaitCompletion()` to wait until HydraDB has processed what the plugin saved, so
+that your next question can find it.
 
-```bash
-openclaw gateway call memory.setCapture --params '{"enabled": false}' --json
-openclaw gateway call memory.awaitIngestion --params '{"timeoutMs": 600000}' --timeout 630000 --json
-```
+The [HydraDB functions](#hydradb-functions) section shows the call for each function.
 
-The [Gateway methods](#gateway-methods) section describes both methods in full.
+## HydraDB functions
 
-## Gateway methods
+The functions run inside the plugin, in `scripts/lib/ingestion.mjs`. The plugin adds two gateway
+methods that run them:
 
-The plugin adds two gateway methods. Call them with `openclaw gateway call` or any gateway client
-that has the `operator.write` scope.
+- `hydradb.ingestion.pause()` stops saving. To run it, call `memory.setCapture` with
+  `{"enabled": false}`.
+- `hydradb.ingestion.resume()` starts saving again. To run it, call `memory.setCapture` with
+  `{"enabled": true}`.
+- `hydradb.ingestion.awaitCompletion()` waits until everything that was saved is ready. To run it,
+  call `memory.awaitIngestion`.
 
-Each method runs a function of the plugin's `hydradb.ingestion` layer, which is in
-`scripts/lib/ingestion.mjs`:
-
-- `memory.setCapture` with `{"enabled": false}` runs `hydradb.ingestion.pause()`.
-- `memory.setCapture` with `{"enabled": true}` runs `hydradb.ingestion.resume()`.
-- `memory.awaitIngestion` runs `hydradb.ingestion.awaitCompletion()`.
-
-A script that already calls the two `memory.*` methods needs no change. The `hydradb.ingestion`
-functions are internal. They are not gateway methods, so the gateway answers `unknown method` if a
-script calls them by name.
+Call the methods with `openclaw gateway call` or any gateway client that has the `operator.write`
+scope. A script that already calls them needs no change. The function names are not gateway
+methods, so the gateway answers `unknown method` to a call such as `hydradb.ingestion.pause`.
 
 If the gateway answers `unknown method: memory.setCapture`, it did not load the plugin, or it
 loaded an older version without these methods. First check that
@@ -248,65 +248,76 @@ OpenClaw versions, for example 2026.6.35, the call then stops with
 device on the Nodes page. `openclaw devices approve` does not help here, because that command
 replaces the pending request with a new one.
 
-The capture setting belongs to one gateway process. Send the agent turns through that same
+Whether saving is paused belongs to one gateway process. Send the agent turns through that same
 gateway. A turn that `openclaw agent --local` runs in its own process does not see the setting, so
-it is saved also when capture is off, and `memory.awaitIngestion` does not wait for its reply.
+it is saved also while saving is paused, and `awaitCompletion()` does not wait for its reply.
 
 Some OpenClaw versions, for example 2026.6.35, also run a turn in the `openclaw agent` process
-when the gateway cannot be reached. A question can then be saved although capture is off. To notice
-this, call `openclaw agent` with `--json` and check the reply. For such a turn, `meta.transport` is
-`embedded` and `meta.fallbackFrom` is `gateway`.
+when the gateway cannot be reached. A question can then be saved although saving is paused. To
+notice this, call `openclaw agent` with `--json` and check the reply. For such a turn,
+`meta.transport` is `embedded` and `meta.fallbackFrom` is `gateway`.
 
-### `memory.setCapture`
+### `hydradb.ingestion.pause()` and `hydradb.ingestion.resume()`
 
-`memory.setCapture` turns capture on or off for the running gateway.
-
-- Params: `{ "enabled": boolean }`. The method ignores unknown keys. If `enabled` is missing or is
-  not a boolean, the method returns `INVALID_REQUEST` with a message that shows the expected shape.
-- Reply: `{ "ok": true, "enabled": <new value>, "previous": <old value> }`.
-
-Capture is on by default. A gateway restart turns it on again. Calling the method twice with the
-same value is safe.
-
-The plugin decides whether to save a turn by the setting at the moment it built that turn's
-prompt. A turn that started while capture was on is saved, even if you turn capture off before
-its reply finishes. A turn that started while capture was off is never saved, not by a retry and
-not by a later session update.
+These functions stop saving and start it again, for the running gateway.
 
 ```bash
 openclaw gateway call memory.setCapture --params '{"enabled": false}' --json
+openclaw gateway call memory.setCapture --params '{"enabled": true}' --json
 ```
+
+- Params: `{ "enabled": boolean }`. `false` pauses saving and `true` resumes it. The method ignores
+  unknown keys. If `enabled` is missing or is not a boolean, the method returns `INVALID_REQUEST`
+  with a message that shows the expected shape.
+- Reply: `{ "ok": true, "enabled": <new value>, "previous": <old value> }`.
 
 ```json
 { "ok": true, "enabled": false, "previous": true }
 ```
 
-### `memory.awaitIngestion`
+Saving is on by default. A gateway restart turns it on again. Making the same call twice is safe.
 
-`memory.awaitIngestion` waits until everything the plugin saved is fully processed by HydraDB, or
-until the time limit passes.
+The plugin decides whether to save a turn by the setting at the moment it built that turn's
+prompt. A turn that started while saving was on is saved, even if you pause saving before its reply
+finishes. A turn that started while saving was paused is never saved, not by a retry and not by a
+later session update.
+
+### `hydradb.ingestion.awaitCompletion()`
+
+This function waits until everything the plugin saved is fully processed by HydraDB, or until the
+time limit passes.
+
+```bash
+openclaw gateway call memory.awaitIngestion --params '{"timeoutMs": 600000}' --timeout 630000 --json
+```
+
+`openclaw gateway call` stops waiting after 10 seconds by default. Set `--timeout` longer than
+`timeoutMs`, or the command stops before the method replies.
 
 - Params: `{ "timeoutMs": <positive integer> }`. `timeoutMs` is optional. The default is `600000`,
   which is 10 minutes. The method ignores unknown keys. A `timeoutMs` that is not a positive
   integer returns `INVALID_REQUEST`.
 - Reply: `{ "ok", "status", "message", "pending", "completed", "failed", "errors", "waitedMs" }`.
 
-The method does these steps within one time limit:
+The function does these steps within one time limit:
 
-1. It waits for turns that started with capture on and have not ended yet. A turn that has still
-   not ended when the time limit passes is pending. The method stops waiting for a turn, and does
-   not count it, in three cases: about 10 seconds after an attempt that ended without an answer,
-   unless OpenClaw tries the turn again; about 10 seconds after the next turn of the same session
-   started; and one hour after the turn started. A turn that ends later is still saved.
+1. It waits for turns that started while saving was on and have not ended yet. A turn that has
+   still not ended when the time limit passes is pending. The function stops waiting for a turn,
+   and does not count it, in three cases. A turn that ends later is still saved.
+   - An attempt ended without an answer, and OpenClaw did not try the turn again within about 10
+     seconds.
+   - The next turn of the same session started more than about 10 seconds ago. OpenClaw runs the
+     turns of a session one after another, so the earlier turn is over.
+   - The turn started more than an hour ago.
 2. It waits for the saves and workspace syncs that run in the background.
 3. It sends saves that failed again. After a network error, or a 429 or 5xx answer from HydraDB, it
    tries until the time limit passes. Any other 4xx answer is final. A workspace sync that failed
    runs again too, and is a failure when it still cannot be completed. It then sends the current
-   files, also when capture is off.
+   files, also while saving is paused.
 4. It checks the processing status of each saved item in HydraDB every second. An item is done
    only when its status is `completed`.
 
-One workspace sync sends at most 25 changed files. The next sync sends the others, and the method
+One workspace sync sends at most 25 changed files. The next sync sends the others, and the function
 does not wait for those. `HYDRADB_MAX_FILES_PER_SYNC` changes the limit.
 
 A call covers what the plugin was asked to save before the call. Turns that other sessions start
@@ -335,12 +346,7 @@ A finished or failed item is reported once and is not in the next reply. If the 
 before the reply, the next call reports it. You can run several calls at the same time. Each of
 them reports every item that it covers.
 
-`openclaw gateway call` stops waiting after 10 seconds by default. Set `--timeout` longer than
-`timeoutMs`, or the command stops before the method replies.
-
-```bash
-openclaw gateway call memory.awaitIngestion --params '{"timeoutMs": 600000}' --timeout 630000 --json
-```
+An example reply:
 
 ```json
 {
@@ -360,10 +366,10 @@ openclaw gateway call memory.awaitIngestion --params '{"timeoutMs": 600000}' --t
 This example saves a short conversation, waits until it is ready, and then asks a question that is
 not saved.
 
-#### Step 1: Turn saving on
+#### Step 1: Resume saving
 
-Saving is on when the gateway starts. Run this command anyway, because saving may still be off from
-an earlier run. The call runs `hydradb.ingestion.resume()`.
+Run `hydradb.ingestion.resume()`. Saving is on when the gateway starts, but it may still be paused
+from an earlier run.
 
 ```bash
 openclaw gateway call memory.setCapture --params '{"enabled": true}' --json
@@ -385,7 +391,7 @@ Recall searches all sessions in the database.
 
 #### Step 3: Wait until the conversation is ready
 
-This call runs `hydradb.ingestion.awaitCompletion()`.
+Run `hydradb.ingestion.awaitCompletion()`.
 
 ```bash
 openclaw gateway call memory.awaitIngestion --params '{"timeoutMs": 600000}' --timeout 630000 --json
@@ -394,9 +400,9 @@ openclaw gateway call memory.awaitIngestion --params '{"timeoutMs": 600000}' --t
 Go to the next step when `status` is `completed`. If `status` is `timeout`, HydraDB is still
 working. Run the same command again to keep waiting.
 
-#### Step 4: Turn saving off
+#### Step 4: Pause saving
 
-This call runs `hydradb.ingestion.pause()`. From here on, the plugin does not save your messages.
+Run `hydradb.ingestion.pause()`. From here on, the plugin does not save your messages.
 
 ```bash
 openclaw gateway call memory.setCapture --params '{"enabled": false}' --json
