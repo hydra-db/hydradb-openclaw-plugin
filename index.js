@@ -57,6 +57,12 @@ function parseContext(out) {
   return ""
 }
 
+/**
+ * Whether a run is one OpenClaw started for itself, for example to review a long conversation for
+ * skills. It is not a turn of the user, and OpenClaw does not always report its end.
+ */
+const isInternalRun = (ctx) => /^agent:[^:]+:internal-session-effects:/i.test(ctx?.sessionKey ?? "")
+
 /** Find the last assistant-authored message object in a message list. */
 function lastAssistantMessage(messages = []) {
   if (!Array.isArray(messages)) return null
@@ -95,7 +101,7 @@ export default function hydradb(api) {
 
   api.on("before_prompt_build", async (event, ctx) => {
     const prompt = event?.prompt ?? ""
-    if (!prompt) return undefined
+    if (!prompt || isInternalRun(ctx)) return undefined
     const sessionId = ctx?.sessionId ?? ctx?.runId ?? "openclaw"
     const ingested = ingestion.startTurn({ sessionId, runId: ctx?.runId, prompt })
     const input = { session_id: sessionId, prompt, ...(ingested ? {} : { ingestion_paused: true }) }
@@ -117,6 +123,7 @@ export default function hydradb(api) {
   })
 
   api.on("agent_end", async (event, ctx) => {
+    if (isInternalRun(ctx)) return
     // Resolve the session id as before_prompt_build does (sessionId then runId)
     // so the save targets the session holding the pending prompt.
     const sessionId = ctx?.sessionId ?? event?.sessionId ?? ctx?.runId ?? event?.runId ?? "openclaw"
