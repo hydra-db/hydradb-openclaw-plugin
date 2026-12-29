@@ -205,9 +205,6 @@ The plugin ships these skills for manual work:
 - `setup` helps you create or fix the plugin configuration.
 - `last-recall` shows what the last recall added to the prompt.
 
-The canonical slash commands are `/hydradb-query`, `/hydradb-ingest`, `/hydradb-list`,
-`/hydradb-inspect`, and `/hydradb-delete`.
-
 ### Control capture and wait for ingestion
 
 A script can control the plugin through the gateway. Call
@@ -297,14 +294,20 @@ until the time limit passes.
 The method does these steps within one time limit:
 
 1. It waits for turns that started with capture on and have not ended yet. A turn that has still
-   not ended when the time limit passes is pending. When the next turn of the same session has
-   started, the method waits only about 10 seconds longer for the earlier one.
+   not ended when the time limit passes is pending. The method stops waiting for a turn, and does
+   not count it, in three cases: about 10 seconds after an attempt that ended without an answer,
+   unless OpenClaw tries the turn again; about 10 seconds after the next turn of the same session
+   started; and one hour after the turn started. A turn that ends later is still saved.
 2. It waits for the saves and workspace syncs that run in the background.
 3. It sends saves that failed again. After a network error, or a 429 or 5xx answer from HydraDB, it
    tries until the time limit passes. Any other 4xx answer is final. A workspace sync that failed
-   runs again too, and is a failure when it still cannot be completed.
+   runs again too, and is a failure when it still cannot be completed. It then sends the current
+   files, also when capture is off.
 4. It checks the processing status of each saved item in HydraDB every second. An item is done
    only when its status is `completed`.
+
+One workspace sync sends at most 25 changed files. The next sync sends the others, and the method
+does not wait for those. `HYDRADB_MAX_FILES_PER_SYNC` changes the limit.
 
 A call covers what the plugin was asked to save before the call. Turns that other sessions start
 later do not make it longer. The reply comes at most about 2 seconds after the time limit.
