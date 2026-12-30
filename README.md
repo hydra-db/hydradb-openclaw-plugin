@@ -18,7 +18,9 @@ The plugin also has three functions that control what is saved:
   plugin saved. Use it instead of `memory.awaitIngestion()`.
 
 Each function is an OpenClaw gateway method. [HydraDB functions](#hydradb-functions) describes them
-in full.
+in full, and
+[Save a conversation, then ask questions about it](#save-a-conversation-then-ask-questions-about-it)
+shows all three in use. Read [Limits](#limits) before you save a large amount of data.
 
 ## How it works
 
@@ -126,6 +128,33 @@ The command writes this block to `~/.openclaw/openclaw.json`. You can also add i
 openclaw gateway restart
 ```
 
+### Check that the plugin is loaded
+
+```bash
+openclaw gateway call hydradb.ingestion.resume --json
+```
+
+The reply is `{ "ok": true, "paused": false }`. If the gateway answers `unknown method`, see
+[Troubleshooting](#troubleshooting).
+
+### Update the plugin
+
+Use version 0.2.3 or later. On OpenClaw 2026.12, earlier versions can return `timeout` from
+`hydradb.ingestion.awaitCompletion` although everything is processed, and they add the same memory
+to a conversation again on every turn.
+
+```bash
+openclaw plugins update hydradb
+openclaw gateway restart
+```
+
+If OpenClaw asks for `--accept-capabilities`, run the update again with that option. The restart
+turns saving on again, so call `hydradb.ingestion.pause` again if saving was paused.
+
+An update does not change what is already saved. Version 0.2.1 and earlier could lose turns from
+search when the turns of a conversation came quickly one after another. Save such a conversation
+again, in a new database so that it is not stored twice.
+
 ### Install from a local checkout
 
 ```bash
@@ -170,6 +199,8 @@ change.
   The default is `memory`.
 - `HYDRADB_AUTO_RECALL` turns recall before each prompt on or off. The default is `true`.
 - `HYDRADB_AUTO_INGEST` turns workspace file sync on or off. The default is `true`.
+- `HYDRADB_MAX_MEMORY_RESULTS` is the largest number of memories that recall adds to a prompt. The
+  default is `6`.
 - `HYDRADB_MAX_CONTEXT_CHARS` limits the length of the recalled text, in characters. There is no
   limit by default.
 - `HYDRADB_PLUGIN_CONFIG` is the path to a JSON configuration file. Use an absolute path.
@@ -226,27 +257,10 @@ that your next question can find it.
 Call the functions with `openclaw gateway call` or any gateway client that has the `operator.write`
 scope.
 
-If the gateway answers `unknown method: hydradb.ingestion.pause`, it did not load the plugin, or it
-loaded an older version without these functions. First check that
-`plugins.entries.hydradb.hooks.allowConversationAccess` is `true`, as described in
-[Install](#install). Then run `openclaw plugins update hydradb` and restart the gateway.
-
-`openclaw gateway call` asks the gateway for more scopes than `openclaw agent` does. On some
-OpenClaw versions, for example 2026.6.35, the call then stops with
-`pairing required: device is asking for more scopes than currently approved` on a machine where
-`openclaw agent` ran first. To avoid this, run `openclaw gateway call` once before the first
-`openclaw agent`. If you already see the error, run `openclaw dashboard` and approve the pending
-device on the Nodes page. `openclaw devices approve` does not help here, because that command
-replaces the pending request with a new one.
-
 Whether saving is paused belongs to one gateway process. Send the agent turns through that same
-gateway. A turn that `openclaw agent --local` runs in its own process does not see the setting, so
-it is saved also while saving is paused, and `awaitCompletion` does not wait for its reply.
+gateway, and do not use `openclaw agent --local`.
 
-Some OpenClaw versions, for example 2026.6.35, also run a turn in the `openclaw agent` process
-when the gateway cannot be reached. A question can then be saved although saving is paused. To
-notice this, call `openclaw agent` with `--json` and check the reply. For such a turn,
-`meta.transport` is `embedded` and `meta.fallbackFrom` is `gateway`.
+If a call fails, see [Troubleshooting](#troubleshooting).
 
 ### `hydradb.ingestion.pause` and `hydradb.ingestion.resume`
 
@@ -284,6 +298,11 @@ openclaw gateway call hydradb.ingestion.awaitCompletion --params '{"timeoutMs": 
   which is 10 minutes. The function ignores unknown keys. A `timeoutMs` that is not a positive
   integer returns `INVALID_REQUEST`.
 - Reply: `{ "ok", "status", "message", "pending", "completed", "failed", "errors", "waitedMs" }`.
+
+HydraDB needs more time for long messages. In our tests, a conversation of 36 long messages was
+ready about 5 to 6.5 minutes after the last reply, and a conversation of 120 short messages was
+ready after 1 to 1.5 minutes. Keep `timeoutMs` at `600000` or higher, and make the call again when
+`status` is `timeout`.
 
 The function does these steps within one time limit:
 
@@ -410,7 +429,140 @@ openclaw agent --session-id question-1 --message "Which day does my team ship th
 To save another conversation, start again with step 1.
 
 All conversations in one HydraDB database share one memory. Use a separate database for each
-conversation if they must not mix.
+conversation if they must not mix. To change the database, set `HYDRADB_DATABASE` in
+`~/.openclaw/.env` and restart the gateway.
+
+#### Run the steps from a script
+
+This Bash script does all five steps. It takes two text files with one message on each line: the
+messages to save, and the questions to ask. It waits again when the status is `timeout`, and it
+stops when a step fails.
+
+```bash
+#!/usr/bin/env bash
+# Usage: bash ask-from-memory.sh messages.txt questions.txt
+set -euo pipefail
+
+conversation="conversation-$(date +%s)"
+
+# Step 1: Resume saving.
+openclaw gateway call hydradb.ingestion.resume --json
+
+# Step 2: Send the messages.
+while IFS= read -r message || [ -n "$message" ]; do
+  openclaw agent --session-id "$conversation" --message "$message" < /dev/null
+done < "$1"
+
+# Step 3: Wait until the conversation is ready, for at most three times 10 minutes.
+for attempt in 1 2 3; do
+  reply=$(openclaw gateway call hydradb.ingestion.awaitCompletion \
+    --params '{"timeoutMs": 600000}' --timeout 630000 --json)
+  status=$(node -p 'JSON.parse(process.argv[1]).status' "$reply")
+  if [ "$status" != timeout ]; then break; fi
+done
+if [ "$status" != completed ]; then
+  echo "The conversation is not ready: $reply" >&2
+  exit 1
+fi
+
+# Step 4: Pause saving.
+openclaw gateway call hydradb.ingestion.pause --json
+
+# Step 5: Ask each question in a new session.
+number=0
+while IFS= read -r question || [ -n "$question" ]; do
+  number=$((number + 1))
+  openclaw agent --session-id "$conversation-question-$number" --message "$question" < /dev/null
+done < "$2"
+```
+
+Keep `< /dev/null` after `openclaw agent`, so that the command cannot read the rest of the file.
+Saving stays paused when the script ends.
+
+## Limits
+
+Some of these limits have a setting. Set it in `~/.openclaw/.env` and restart the gateway.
+
+### What is saved
+
+- The plugin saves text only. It does not save images, audio, or video. To make their content part
+  of the memory, describe it in the text of the message.
+- The plugin replaces text that looks like a credential, for example an API key or a password,
+  before it sends anything to HydraDB. This applies to messages, replies, files, and search queries.
+- A message that starts with `/` is a command for OpenClaw. The plugin does not save it.
+- One workspace sync sends at most 25 changed files, and a file can have at most 50 MB.
+  `HYDRADB_MAX_FILES_PER_SYNC` and `HYDRADB_MAX_FILE_SIZE_BYTES` change these limits. If you want
+  only conversations in the memory, set `HYDRADB_AUTO_INGEST=false`.
+
+### What is recalled
+
+- Recall adds at most 6 memories to a prompt. If a memory is saved but often missing from the
+  recalled text, set `HYDRADB_MAX_MEMORY_RESULTS` to a higher number, for example `10`.
+- The recalled text has no length limit by default. In our tests with long messages it had about
+  20,000 to 30,000 characters for each question. If your model has a small context window, set
+  `HYDRADB_MAX_CONTEXT_CHARS`. The lowest value is `512`.
+
+### Waiting and pausing
+
+- `timeoutMs` can be at most 24 hours. A higher value counts as 24 hours.
+- A pause ends when the gateway restarts.
+
+## Troubleshooting
+
+### The gateway answers `unknown method: hydradb.ingestion.pause`
+
+The gateway did not load the plugin, or it loaded an older version without these functions. First
+check that `plugins.entries.hydradb.hooks.allowConversationAccess` is `true`, as described in
+[Allow conversation access](#allow-conversation-access). Then
+[update the plugin](#update-the-plugin) and restart the gateway.
+
+### The installation stops in a script
+
+Without a terminal, OpenClaw cannot ask for a confirmation. It stops and names the option that it
+needs, `--force` or `--accept-capabilities`. Run the command again with that option. OpenClaw can
+ask for one option after the other.
+
+### `openclaw gateway call` stops with `pairing required`
+
+`openclaw gateway call` asks the gateway for more scopes than `openclaw agent` does. On some
+OpenClaw versions, for example 2026.6.35, the call then stops with
+`pairing required: device is asking for more scopes than currently approved` on a machine where
+`openclaw agent` ran first. To avoid this, run `openclaw gateway call` once before the first
+`openclaw agent`.
+
+If you already see the error, run `openclaw dashboard` and approve the pending device on the Nodes
+page. `openclaw devices approve` does not help here, because that command replaces the pending
+request with a new one.
+
+### `openclaw gateway call` stops before the function replies
+
+The command has its own time limit of 10 seconds. Set `--timeout` higher than `timeoutMs`.
+
+### The status is `timeout`
+
+HydraDB is still working. Nothing is lost. Make the same call again to keep waiting.
+
+### The status is `failed`
+
+`errors` gives the reason for each item that was not saved. Correct the cause and send those
+messages again.
+
+### A question was saved although saving was paused
+
+The turn did not run in the gateway in which you paused saving.
+
+- `openclaw agent --local` runs a turn in its own process. That process does not see the setting,
+  and `awaitCompletion` does not wait for its reply.
+- Some OpenClaw versions, for example 2026.6.35, also run a turn in the `openclaw agent` process
+  when the gateway cannot be reached. To notice this, call `openclaw agent` with `--json` and check
+  the reply. For such a turn, `meta.transport` is `embedded` and `meta.fallbackFrom` is `gateway`.
+- A gateway restart turns saving on again.
+
+### The answers do not use the memory
+
+1. Check that `hydradb.ingestion.awaitCompletion` returned `completed` before you asked.
+2. Check that the gateway still uses the `HYDRADB_DATABASE` in which the conversation was saved.
+3. Set `HYDRADB_MAX_MEMORY_RESULTS` to a higher number, for example `10`, and restart the gateway.
 
 ## Compatibility
 
